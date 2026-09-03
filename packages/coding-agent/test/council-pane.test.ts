@@ -69,7 +69,12 @@ function plain(lines: readonly string[]): string {
 
 /** The status glyph of a rendered body row, with the frame border and tree connector stripped. */
 function rowIcon(line: string): string {
-	return Bun.stripANSI(line).replace(/[│├└]/g, " ").trim().split(" ")[0] ?? "";
+	return (
+		Bun.stripANSI(line)
+			.replace(/[│├└]/g, " ")
+			.trim()
+			.split(" ")[0] ?? ""
+	);
 }
 
 /** Spend is dot-joined like a member row and capped at two decimals, never `$0.0000`. */

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -6,7 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -98,11 +99,92 @@ describe("AgentSession title generation disposal", () => {
 
 		const generation = harness.session.generateTitle("Investigate shutdown");
 		await harness.started;
-		expect(harness.getApiKey.mock.calls[0]?.[1]).toBe(harness.providerSessionId);
-		expect(harness.resolver.mock.calls[0]?.[1]).toBe(harness.providerSessionId);
+		const titleSessionId = harness.getApiKey.mock.calls[0]?.[1];
+		expect(titleSessionId).toBeTruthy();
+		expect(harness.resolver.mock.calls[0]?.[1]).toBe(titleSessionId);
 		harness.session.beginDispose();
 
 		expect(harness.requestSignal()?.aborted).toBe(true);
+		expect(await generation).toBeNull();
+	});
+
+	it("isolates the title provider session without changing credentials and aborts it during disposal", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		store.saveOAuth("anthropic", {
+			access: "account-a-token",
+			refresh: "account-a-refresh",
+			expires: Date.now() + 60_000,
+			accountId: "account-a",
+		});
+		store.saveOAuth("anthropic", {
+			access: "account-b-token",
+			refresh: "account-b-refresh",
+			expires: Date.now() + 60_000,
+			accountId: "account-b",
+		});
+		const storage = new AuthStorage(store);
+		authStorage = storage;
+		const modelRegistry = new ModelRegistry(storage);
+		await storage.reload();
+		storage.clearConfigApiKeys();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const providerSessionId = "provider-session";
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"providers.tinyModel": "online",
+		});
+		settings.overrideModelRoles({ smol: `${model.provider}/${model.id}` });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: createMockModel({ responses: [{ content: ["Done"] }] }).stream,
+		});
+		const pinnedAccount = storage.listOAuthAccounts("anthropic").find(account => account.accountId === "account-b");
+		if (!pinnedAccount) throw new Error("Expected account-b credential");
+		expect(storage.pinSessionOAuthAccount("anthropic", providerSessionId, pinnedAccount.credentialId)).toBe(true);
+		let titleProvider: string | undefined;
+		let titleCredentialId: number | undefined;
+		const getApiKey = vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (requestModel, sessionId) => {
+			titleProvider = requestModel.provider;
+			titleCredentialId = storage
+				.listOAuthAccounts(requestModel.provider, sessionId)
+				.find(account => account.active)?.credentialId;
+			return "test-key";
+		});
+		const resolver = vi.spyOn(modelRegistry, "resolver");
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			providerSessionId,
+		});
+		expect(
+			storage.listOAuthAccounts("anthropic", providerSessionId).find(account => account.active)?.credentialId,
+		).toBe(pinnedAccount.credentialId);
+		const started = Promise.withResolvers<void>();
+		const response = Promise.withResolvers<ai.AssistantMessage>();
+		let requestSignal: AbortSignal | undefined;
+		vi.spyOn(ai, "completeSimple").mockImplementation((_model, _context, options) => {
+			requestSignal = options?.signal;
+			requestSignal?.addEventListener("abort", () => response.resolve(createAssistantMessage("")), { once: true });
+			started.resolve();
+			return response.promise;
+		});
+
+		const generation = session.generateTitle("Investigate shutdown");
+		await started.promise;
+		const titleSessionId = getApiKey.mock.calls[0]?.[1];
+		expect(titleSessionId).toBeTruthy();
+		expect(titleSessionId).not.toBe(providerSessionId);
+		expect(resolver.mock.calls[0]?.[1]).toBe(titleSessionId);
+		expect(titleProvider).toBe("anthropic");
+		expect(titleCredentialId).toBe(pinnedAccount.credentialId);
+		session.beginDispose();
+
+		expect(requestSignal?.aborted).toBe(true);
 		expect(await generation).toBeNull();
 	});
 

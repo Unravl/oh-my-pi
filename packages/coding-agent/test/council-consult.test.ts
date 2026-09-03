@@ -20,7 +20,8 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import * as subagents from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import * as git from "@oh-my-pi/pi-coding-agent/utils/git";
+import type { VcsRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 const cwd = fs.realpathSync(process.cwd());
 
@@ -120,7 +121,7 @@ beforeEach(() => {
 		warning: undefined,
 		error: undefined,
 	}));
-	spyOn(git.repo, "root").mockResolvedValue(cwd);
+	spyOn(vcs, "repo").mockReturnValue({ root: () => cwd } as unknown as VcsRepo);
 	spyOn(instructions, "captureCouncilInstructionSnapshot").mockResolvedValue(instructionSnapshot);
 	spyOn(subagents, "resolveEffectiveSubagentPolicy").mockImplementation(
 		async request => ({ agentName: request.agent }) as EffectiveSubagentPolicy,

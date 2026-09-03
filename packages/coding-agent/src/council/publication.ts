@@ -117,7 +117,7 @@ export function councilPublicationSlug(text: string, maxLength: number = COUNCIL
 	if (slug === "" && words.length > 0) slug = words[0]!.slice(0, maxLength);
 	// Loop until nothing strips: `…-plan-brief` has to lose both suffixes, and a task ending in
 	// `plan plan` has to lose the repeat.
-	for (let stripped = true; stripped; ) {
+	for (let stripped = true; stripped;) {
 		stripped = false;
 		for (const stem of RESERVED_SLUG_STEMS) {
 			if (!slug.endsWith(`-${stem}`)) continue;

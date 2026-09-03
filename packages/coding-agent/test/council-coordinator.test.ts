@@ -1128,7 +1128,7 @@ describe("CouncilCoordinator", () => {
 		});
 		let roundOneAccepted = false;
 		const rejectionMessages: string[] = [];
-		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (message, options) => {
+		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (message, options?) => {
 			if (typeof message.content !== "string") throw new Error("Expected a plain-text adjudication prompt");
 			harness.prompts.push(message.content);
 			options?.onPromptStart?.();
@@ -1166,6 +1166,7 @@ describe("CouncilCoordinator", () => {
 			const result = await active(JSON.stringify(payload));
 			if (result.isError) rejectionMessages.push(JSON.stringify(result.content));
 			else roundOneAccepted = true;
+			return true;
 		});
 		const coordinator = new CouncilCoordinator(harness.host);
 
@@ -2051,13 +2052,13 @@ describe("CouncilCoordinator", () => {
 				: structuredResult(request, { readiness: "ready", findings: [], strengths: [], missingContext: [] }),
 		);
 		let attempts = 0;
-		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options) => {
+		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options?) => {
 			options?.onPromptStart?.();
 			harness.host.session.messages.push(adjudicationTurn());
 			attempts++;
 			// The first turn ends without writing a payload, which is exactly what the repair turn exists
 			// for; both turns still appended an assistant message and must both be billed.
-			if (attempts === 1) return;
+			if (attempts === 1) return true;
 			const active = harness.toolSession.peekCouncilHandler?.();
 			if (!active) throw new Error("Expected an adjudication handler");
 			const result = await active(
@@ -2068,6 +2069,7 @@ describe("CouncilCoordinator", () => {
 				}),
 			);
 			if (result.isError) throw new Error("Test adjudication was rejected");
+			return true;
 		});
 		const coordinator = new CouncilCoordinator(harness.host);
 
@@ -2310,7 +2312,7 @@ describe("CouncilCoordinator", () => {
 		);
 		const turnEntered = Promise.withResolvers<void>();
 		const releaseTurn = Promise.withResolvers<void>();
-		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options) => {
+		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options?) => {
 			options?.onPromptStart?.();
 			// Assistant messages land at `message_end`, so the slice grows *during* the turn.
 			harness.host.session.messages.push(adjudicationTurn());
@@ -2320,6 +2322,7 @@ describe("CouncilCoordinator", () => {
 			if (!active) throw new Error("Expected an adjudication handler");
 			const result = await active(JSON.stringify({ plan: PLAN, dispositions: [] }));
 			if (result.isError) throw new Error("Test adjudication was rejected");
+			return true;
 		});
 		const coordinator = new CouncilCoordinator(harness.host);
 
@@ -2353,7 +2356,7 @@ describe("CouncilCoordinator", () => {
 		);
 		const turnEntered = Promise.withResolvers<void>();
 		const releaseTurn = Promise.withResolvers<void>();
-		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options) => {
+		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options?) => {
 			options?.onPromptStart?.();
 			harness.host.session.messages.push(adjudicationTurn());
 			turnEntered.resolve();
@@ -2362,6 +2365,7 @@ describe("CouncilCoordinator", () => {
 			if (!active) throw new Error("Expected an adjudication handler");
 			const result = await active(JSON.stringify({ plan: PLAN, dispositions: [] }));
 			if (result.isError) throw new Error("Test adjudication was rejected");
+			return true;
 		});
 		const coordinator = new CouncilCoordinator(harness.host);
 		// The pane reads the adjudicator's spend from the live row plus the durable bucket. Once the
@@ -2404,18 +2408,19 @@ describe("CouncilCoordinator", () => {
 		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		let attempt = 0;
-		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options) => {
+		spyOn(harness.host.session, "promptCustomMessage").mockImplementation(async (_message, options?) => {
 			const index = attempt++;
 			options?.onPromptStart?.();
 			harness.host.session.messages.push(adjudicationTurn());
 			entered[index]!.resolve();
 			await release[index]!.promise;
 			// The first turn ends without a payload, which is what the repair turn exists for.
-			if (index === 0) return;
+			if (index === 0) return true;
 			const active = harness.toolSession.peekCouncilHandler?.();
 			if (!active) throw new Error("Expected an adjudication handler");
 			const result = await active(JSON.stringify({ plan: PLAN, dispositions: [] }));
 			if (result.isError) throw new Error("Test adjudication was rejected");
+			return true;
 		});
 		const coordinator = new CouncilCoordinator(harness.host);
 

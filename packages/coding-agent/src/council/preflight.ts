@@ -13,7 +13,7 @@ import * as subagents from "../task/structured-subagent";
 import type { ConfiguredThinkingLevel } from "../thinking";
 import * as thinking from "../thinking";
 import type { ToolSession } from "../tools";
-import * as git from "../utils/git";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	COUNCIL_ADJUDICATOR_ROLE,
 	COUNCIL_PLANNER_ROLE,
@@ -625,14 +625,14 @@ export async function resolveCouncilRepositoryContext(
 			);
 		}
 	};
-	const cwd = await repositoryProbe(() => fs.realpath(host.sessionManager.getCwd()));
+	const cwd = await repositoryProbe(async () => String(await fs.realpath(host.sessionManager.getCwd())));
 	checkpoint();
-	const discoveredRoot = await repositoryProbe(() => git.repo.root(cwd));
+	const discoveredRoot = await repositoryProbe(async () => vcs.repo(cwd)?.root() ?? null);
 	checkpoint();
 	// `realpath` is load-bearing, not a redundant canonicalization: `git rev-parse --show-toplevel`
 	// emits forward slashes even on Windows (`C:/Users/foo/repo`), and every downstream containment
 	// check compares against `path`-built native separators.
-	const repoRoot = await repositoryProbe(() => fs.realpath(discoveredRoot ?? cwd));
+	const repoRoot = await repositoryProbe(async () => String(await fs.realpath(discoveredRoot ?? cwd)));
 	checkpoint();
 	let instructionSnapshot: CouncilInstructionSnapshot;
 	try {

@@ -10,7 +10,6 @@ import councilAdjudicatorMd from "../prompts/agents/council-adjudicator.md" with
 import councilConsultantMd from "../prompts/agents/council-consultant.md" with { type: "text" };
 import councilMemberMd from "../prompts/agents/council-member.md" with { type: "text" };
 import councilPlannerMd from "../prompts/agents/council-planner.md" with { type: "text" };
-import designerMd from "../prompts/agents/designer.md" with { type: "text" };
 // Embed agent markdown files at build time
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
 import librarianMd from "../prompts/agents/librarian.md" with { type: "text" };
@@ -48,7 +47,6 @@ function buildAgentContent(def: EmbeddedAgentDef): string {
 
 const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
 	{ fileName: "scout.md", template: scoutMd },
-	{ fileName: "designer.md", template: designerMd },
 	{ fileName: "reviewer.md", template: reviewerMd },
 	{ fileName: "security-reviewer.md", template: securityReviewerMd },
 	{ fileName: "librarian.md", template: librarianMd },

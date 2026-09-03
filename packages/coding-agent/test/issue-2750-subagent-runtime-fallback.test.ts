@@ -85,6 +85,8 @@ function createYieldingSession(fallback: "served" | "unproven" | false = "served
 			});
 		},
 		waitForIdle: async () => {},
+		prepareForHeadlessAdvisorDrain: () => {},
+		waitForAdvisorCatchup: async () => true,
 		getLastAssistantMessage: () => undefined,
 		abort: async () => {},
 		dispose: async () => {},

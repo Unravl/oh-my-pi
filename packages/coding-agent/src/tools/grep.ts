@@ -63,6 +63,7 @@ import {
 	splitPathAndSelPreferringLiteral,
 	toPathList,
 } from "./path-utils";
+import { isRawSelector } from "./read-selector";
 import {
 	createCachedComponent,
 	formatCodeFrameLine,
@@ -134,8 +135,10 @@ interface GrepPathSpec {
  * Mirror of read's `parseSel` selector grammar (`read.ts`) so `grep` accepts
  * exactly the internal-URL selectors `read` accepts: a single chunk that is a
  * line range, `raw`, or `conflicts`; or a two-chunk compound of exactly one `raw`
- * plus one line range. Everything else (`:-10`, `:1-1:1-2`, `:conflicts:1-1`,
- * `:raw:conflicts`) is rejected.
+ * plus one line range. Everything else (`:1-1:1-2`, `:conflicts:1-1`,
+ * `:raw:conflicts`) is rejected. Read's `:-N` tail is rejected too: a tail is
+ * only meaningful once the resource's line count is known, and search filters
+ * matches by absolute line number.
  *
  * This mirrors the *accepted set* of `parseSel`; `read` rejects the same shapes
  * caller-side when a peeled internal-URL selector parses as `none`, so neither
@@ -166,8 +169,9 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 		// still honor any embedded line range as a match filter.
 		const internalSplit = splitInternalUrlSel(entry);
 		if (internalSplit.sel !== undefined) {
-			// Reject selectors read's parseSel would reject (`:-10`, `:1-1:1-2`,
-			// `:conflicts:1-1`) instead of silently widening the search or dropping a chunk.
+			// Reject selectors read's parseSel would reject (`:1-1:1-2`, `:conflicts:1-1`)
+			// plus read-only tails (`:-10`) instead of silently widening the search or
+			// dropping a chunk.
 			if (!isReadSelectorGrammar(internalSplit.sel)) {
 				throw new ToolError(
 					`path entry "${entry}" has an invalid selector ":${internalSplit.sel}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
@@ -774,6 +778,7 @@ async function resolveInternalSearchInputs(opts: {
 	archiveDisplayMap: ReadonlyMap<string, string>;
 	localProtocolOptions?: LocalProtocolOptions;
 	skills?: ResolveContext["skills"];
+	sessionFile?: string;
 }): Promise<InternalSearchInputResolution> {
 	const internalRouter = InternalUrlRouter.instance();
 	const paths = opts.resolvedPaths.slice();
@@ -786,6 +791,7 @@ async function resolveInternalSearchInputs(opts: {
 		cwd: opts.cwd,
 		settings: opts.settings,
 		signal: opts.signal,
+		sessionFile: opts.sessionFile,
 		localProtocolOptions: opts.localProtocolOptions,
 		skills: opts.skills,
 		skipDirectoryListing: true,
@@ -974,7 +980,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (!target) return undefined;
 				const materialized = await materializeReadUrlToFile(
 					this.session,
-					{ path: target.path, raw: target.raw },
+					{ path: target.path, raw: isRawSelector(target.sel) },
 					signal,
 				);
 				materializedExternalPaths.set(rawPath, materialized.path);
@@ -997,6 +1003,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					archiveDisplayMap,
 					localProtocolOptions: this.session.localProtocolOptions,
 					skills: this.session.skills,
+					sessionFile: this.session.getSessionFile() ?? undefined,
 				});
 				const searchablePaths = internalResolution.paths;
 				const { virtualResources, virtualPathSet, virtualInputIndexes } = internalResolution;
@@ -1035,15 +1042,16 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						rawPaths: searchablePaths,
 						cwd: this.session.cwd,
 						internalUrlAction: "search",
-						trackImmutableSources: true,
-						surfaceExactFilePaths: true,
-						fanOutFileTargets: true,
-						multipathStatHint: " (`path` list entries must each exist relative to cwd)",
 						settings: this.session.settings,
 						signal,
 						localProtocolOptions: this.session.localProtocolOptions,
 						skills: this.session.skills,
+						sessionFile: this.session.getSessionFile() ?? undefined,
 						resolveExternalUrl: materializeExternalUrlForSearch,
+						trackImmutableSources: true,
+						surfaceExactFilePaths: true,
+						fanOutFileTargets: true,
+						multipathStatHint: " (`path` list entries must each exist relative to cwd)",
 					});
 					searchPath = scope.searchPath;
 					isDirectory = scope.isDirectory;
@@ -1352,6 +1360,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				let totalMatchLimitReached = false;
 				if (windowFiles.length > 0) {
 					const lists = windowFiles.map(file => matchesByPath.get(file) ?? []);
+					// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 					const cursors = new Array<number>(lists.length).fill(0);
 					let anyAdded = true;
 					while (anyAdded) {
@@ -1562,11 +1571,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const displayText = displayLines.join("\n");
 				const truncated = Boolean(
 					fileLimitReached ||
-						perFileLimitReached ||
-						totalMatchLimitReached ||
-						result.limitReached ||
-						truncation.truncated ||
-						linesTruncated,
+					perFileLimitReached ||
+					totalMatchLimitReached ||
+					result.limitReached ||
+					truncation.truncated ||
+					linesTruncated,
 				);
 				const details: GrepToolDetails = {
 					scopePath,

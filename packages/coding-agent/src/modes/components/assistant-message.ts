@@ -1,36 +1,55 @@
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import {
-	Container,
-	Image,
-	type ImageBudget,
-	ImageProtocol,
-	Markdown,
-	replaceTabs,
-	Spacer,
-	TERMINAL,
-	Text,
-} from "@oh-my-pi/pi-tui";
+import { Container, Image, type ImageBudget, ImageProtocol, Markdown, Spacer, TERMINAL, Text } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { AssistantThinkingRenderer } from "../../extensibility/extensions/types";
 import { getMarkdownTheme, theme } from "../../modes/theme/theme";
-import { expandKeyHint, getPreviewLines, resolveImageOptions, TRUNCATE_LENGTHS } from "../../tools/render-utils";
+import { resolveImageOptions } from "../../tools/render-utils";
+import { WidthAwareText } from "../../tui";
 import { convertImageToPng } from "../../utils/image-loading";
 import { canonicalizeMessage, formatThinkingForDisplay, hasDisplayableThinking } from "../../utils/thinking-display";
 import { resolveAssistantErrorPresentation } from "../utils/transcript-render-helpers";
 import { type CacheInvalidation, CacheInvalidationMarkerComponent } from "./cache-invalidation-marker";
+import { formatErrorBlock } from "./error-block";
+import { isRowPrefix, type TranscriptStableRow, trimBlankEdges } from "./transcript-container";
 
 /**
- * Max lines of a turn-ending provider error rendered inline in the transcript.
- * Bounds pathological error bodies — e.g. a proxy 502 whose body is a full HTML
- * page — so they can't flood the scrollback. Blank lines are dropped and each
- * line is width-truncated by {@link getPreviewLines}. Full text is still kept in
- * the persisted session.
+ * Max wrapped rows of a turn-ending provider error rendered inline in the
+ * transcript. Bounds pathological error bodies — e.g. a proxy 502 whose body
+ * is a full HTML page — so they can't flood the scrollback, while a long
+ * single-line body wraps to the width instead of being cut at a fixed column.
+ * Full text is still kept in the persisted session.
  */
-const MAX_TRANSCRIPT_ERROR_LINES = 8;
+const MAX_TRANSCRIPT_ERROR_ROWS = 8;
+const EMPTY_STABLE_RENDER: readonly string[] = [];
 
 type ThinkingContentBlock = Extract<AssistantMessage["content"][number], { type: "thinking" }>;
 type DisplayThinkingContentBlock = ThinkingContentBlock & { rawThinking?: string };
+type StableThinkingPart = { kind: "thinking"; text: string } | { kind: "spacer" };
+
+/**
+ * One published prefix of the leading visible-thinking run. Later snapshots
+ * extend earlier ones part-wise (only the final thinking part may grow), so
+ * rendered stable rows only ever gain a suffix — the append-only transcript
+ * contract that lets them retire into native scrollback mid-stream.
+ */
+interface ThinkingStableSnapshot {
+	readonly key: string;
+	readonly parts: readonly StableThinkingPart[];
+}
+
+function isSnapshotExtension(previous: ThinkingStableSnapshot, current: ThinkingStableSnapshot): boolean {
+	if (previous.parts.length > current.parts.length) return false;
+	for (let index = 0; index < previous.parts.length; index++) {
+		const before = previous.parts[index]!;
+		const after = current.parts[index]!;
+		if (before.kind !== after.kind) return false;
+		if (before.kind === "spacer" || after.kind === "spacer") continue;
+		const isLast = index === previous.parts.length - 1;
+		if (isLast ? !after.text.startsWith(before.text) : after.text !== before.text) return false;
+	}
+	return true;
+}
 
 function resolveThinkingDisplay(block: ThinkingContentBlock, proseOnly: boolean): { text: string; visible: boolean } {
 	const rawThinking = (block as DisplayThinkingContentBlock).rawThinking;
@@ -45,15 +64,6 @@ function resolveThinkingDisplay(block: ThinkingContentBlock, proseOnly: boolean)
 		visible: hasDisplayableThinking(rawThinking ?? block.thinking, formatted),
 	};
 }
-
-/**
- * Whether `text` contains a ` ```mermaid ` fence (open or closed) outside
- * ordinary code fences. Mermaid defers native-scrollback settling wholesale
- * (see {@link AssistantMessageComponent.getTranscriptBlockSettledRows}): its
- * ASCII rendering resolves asynchronously, so even a completed fence can
- * re-layout rows that already looked settled. Fence-aware so a mermaid
- * example inside a regular code block never triggers the deferral.
- */
 
 /**
  * Frames for the streaming "thinking" pulse rendered in place of a hidden
@@ -150,12 +160,20 @@ function lerpHex(from: string, to: string, t: number): string {
 }
 
 /**
- * Component that renders a complete assistant message
+ * Renders an assistant message; streaming content remains mutable until the
+ * provider finalizes it because later deltas can revise earlier Markdown.
+ * The exception is the leading run of visible thinking blocks: raw thinking
+ * only ever appends, so its frozen Markdown prefix publishes as append-only
+ * stable rows ({@link AppendOnlyTranscriptBlock}) and can retire into native
+ * scrollback while the block still streams — a long reasoning trace is no
+ * longer clipped to the mutable viewport.
  */
 export class AssistantMessageComponent extends Container {
+	readonly transcriptBlockMode = "appendOnly" as const;
 	#contentContainer: Container;
 	#markerSlot: Container;
 	#lastMessage?: AssistantMessage;
+	#emergencyText?: Markdown;
 	#toolImagesByCallId = new Map<string, ImageContent[]>();
 	#convertedKittyImages = new Map<string, ImageContent>();
 	#showImages = true;
@@ -173,7 +191,7 @@ export class AssistantMessageComponent extends Container {
 	#errorPinned = false;
 	/**
 	 * Whether the inline turn-ending error block renders its full body instead of
-	 * the {@link MAX_TRANSCRIPT_ERROR_LINES}-capped preview. Toggled by
+	 * the {@link MAX_TRANSCRIPT_ERROR_ROWS}-capped preview. Toggled by
 	 * {@link setExpanded} so Ctrl+O (tool-output expansion) reveals a long
 	 * provider error whose tail would otherwise be unreachable in the live TUI.
 	 */
@@ -213,6 +231,11 @@ export class AssistantMessageComponent extends Container {
 	 *  Undefined until the first thinking update of this block. */
 	#lastTokenCount: number | undefined;
 	#lastTokenTime = 0;
+	/** Published width-independent thinking prefixes; grows only, never retracts. */
+	#stableSnapshots: ThinkingStableSnapshot[] = [];
+	#transcriptStableRows: TranscriptStableRow[] = [];
+	/** Rendered stable rows memoized by `${count}:${width}`, insertion-evicted. */
+	#stableRenderCache = new Map<string, readonly string[]>();
 	/** Provider-reported tokens in the live thinking block — reasoning tokens when
 	 *  the provider streams them, else total output — shown dimmed beside the
 	 *  speed badge. 0 when no thinking is streaming. */
@@ -239,14 +262,15 @@ export class AssistantMessageComponent extends Container {
 		super();
 		this.#transcriptBlockFinalized = message !== undefined;
 
-		// Slim cache-invalidation divider, populated above the content when this
-		// turn's request lost the prompt cache (see setCacheInvalidation).
-		this.#markerSlot = new Container();
-		this.addChild(this.#markerSlot);
-
-		// Container for text/thinking content
+		// Container for text/thinking content.
 		this.#contentContainer = new Container();
 		this.addChild(this.#contentContainer);
+
+		// Cache-miss usage arrives only at message end. Keep its divider after
+		// streamed content so rows already emitted to native history remain a
+		// prefix of this append-only block.
+		this.#markerSlot = new Container();
+		this.addChild(this.#markerSlot);
 
 		if (message) {
 			this.updateContent(message);
@@ -254,10 +278,9 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	/**
-	 * Show or clear the slim cache-invalidation divider above this turn. Set at
-	 * `message_end` (live) or during rebuild, once the turn's usage is known and
-	 * compared against the previous turn's cache footprint. Bumps the transcript
-	 * block version so the change repaints even after content finalized.
+	 * Show or clear the trailing cache-invalidation divider. Set at `message_end`
+	 * (live) or during rebuild, once the turn's usage is known and compared
+	 * against the previous turn's cache footprint.
 	 */
 	setCacheInvalidation(info: CacheInvalidation | undefined): void {
 		this.#markerSlot.clear();
@@ -411,6 +434,144 @@ export class AssistantMessageComponent extends Container {
 		return this.#transcriptBlockFinalized;
 	}
 
+	override render(width: number): readonly string[] {
+		const rows = super.render(width);
+		this.#publishStableSnapshot(rows, width);
+		return rows;
+	}
+
+	/** Width-independent stable identities for the streamed leading thinking run. */
+	getTranscriptStableRows(): readonly TranscriptStableRow[] {
+		return this.#transcriptStableRows;
+	}
+
+	/**
+	 * Drop every published thinking stable row. Called by the transcript
+	 * container during a visibility-driven destructive replay so the head no
+	 * longer re-emits reasoning captured while thinking was visible. Safe only
+	 * because the paired display reset clears the scrollback those rows occupied
+	 * — see {@link AppendOnlyTranscriptBlock.resetTranscriptStableRows}.
+	 */
+	resetTranscriptStableRows(): void {
+		this.#stableSnapshots = [];
+		this.#transcriptStableRows = [];
+		this.#stableRenderCache.clear();
+	}
+
+	renderTranscriptStableRows(count: number, width: number): readonly string[] {
+		const index = Math.min(Math.trunc(count), this.#stableSnapshots.length);
+		if (index <= 0) return EMPTY_STABLE_RENDER;
+		const key = `${index}:${width}`;
+		const cached = this.#stableRenderCache.get(key);
+		if (cached) return cached;
+		const rows = this.#renderStableSnapshot(this.#stableSnapshots[index - 1]!, width);
+		this.#stableRenderCache.set(key, rows);
+		// Bounded: the container re-requests only recent counts at live widths.
+		if (this.#stableRenderCache.size > 64) {
+			const oldest = this.#stableRenderCache.keys().next().value;
+			if (oldest !== undefined) this.#stableRenderCache.delete(oldest);
+		}
+		return rows;
+	}
+
+	/**
+	 * Publish the frozen prefix of the leading visible-thinking run as stable
+	 * transcript rows so a long reasoning stream can retire into native
+	 * scrollback mid-turn. Only thinking publishes: streamed text deltas can
+	 * revise earlier Markdown, and published bytes must never change — they may
+	 * already sit in terminal history. Every guard skips publication; nothing
+	 * ever retracts it.
+	 */
+	#publishStableSnapshot(rendered: readonly string[], width: number): void {
+		const snapshot = this.#currentStableSnapshot();
+		if (!snapshot) return;
+		const previous = this.#stableSnapshots.at(-1);
+		if (previous?.key === snapshot.key) return;
+		if (previous && !isSnapshotExtension(previous, snapshot)) return;
+		const currentRows = this.#renderStableSnapshot(snapshot, width);
+		// The container verifies stable rows against the blank-trimmed render.
+		if (!isRowPrefix(currentRows, trimBlankEdges(rendered))) return;
+		const previousRows = previous
+			? this.renderTranscriptStableRows(this.#stableSnapshots.length, width)
+			: EMPTY_STABLE_RENDER;
+		if (!isRowPrefix(previousRows, currentRows)) return;
+		// Each stable row must add at least one physical row at every width.
+		if (currentRows.length === previousRows.length) return;
+		this.#stableSnapshots.push(snapshot);
+		this.#transcriptStableRows.push({ key: snapshot.key });
+		this.#stableRenderCache.set(`${this.#stableSnapshots.length}:${width}`, currentRows);
+	}
+
+	/**
+	 * Width-independent parts eligible for publication right now: the leading
+	 * run of visible thinking blocks, ending inside the streaming block at
+	 * Markdown's frozen boundary. Undefined whenever any prefix byte could
+	 * still change (finalized or non-transient renders, marker rows, extension
+	 * components, hidden thinking, or no frozen prefix yet).
+	 */
+	#currentStableSnapshot(): ThinkingStableSnapshot | undefined {
+		if (this.#transcriptBlockFinalized || !this.#lastUpdateTransient) return undefined;
+		if (this.#markerSlot.children.length > 0) return undefined;
+		const items = this.#fastPathItems;
+		if (!items || items.length === 0) return undefined;
+		const parts: StableThinkingPart[] = [];
+		let itemIndex = 0;
+		for (const child of this.#contentContainer.children) {
+			const item = items[itemIndex];
+			if (item?.md === child) {
+				// Text blocks never publish: their deltas can revise earlier rows.
+				if (item.blockType !== "thinking") break;
+				if (itemIndex === items.length - 1) {
+					// Streaming block: publish Markdown's frozen prefix, and only
+					// once non-blank content exists past it — the thinking fold may
+					// still rewrite the display text's last non-blank line (prose
+					// ellipsis), which must stay out of published bytes.
+					const frozen = item.md.getLastRenderStableText();
+					if (frozen.length > 0 && /\S/.test(item.lastText.slice(frozen.length))) {
+						parts.push({ kind: "thinking", text: frozen });
+					}
+					break;
+				}
+				parts.push({ kind: "thinking", text: item.lastText });
+				itemIndex++;
+				continue;
+			}
+			if (child instanceof Spacer) {
+				parts.push({ kind: "spacer" });
+				continue;
+			}
+			// Unknown child (thinking extension, pulse, image, error row): stop.
+			break;
+		}
+		while (parts.at(-1)?.kind === "spacer") parts.pop();
+		if (!parts.some(part => part.kind === "thinking")) return undefined;
+		return { key: JSON.stringify(parts), parts };
+	}
+
+	#renderStableSnapshot(snapshot: ThinkingStableSnapshot, width: number): readonly string[] {
+		const rows: string[] = [];
+		for (const part of snapshot.parts) {
+			if (part.kind === "spacer") {
+				rows.push("");
+				continue;
+			}
+			// Constructor args mirror the live thinking Markdown exactly so these
+			// rows are byte-identical to the block render's prefix.
+			const markdown = new Markdown(part.text, 1, 0, getMarkdownTheme(), {
+				color: (text: string) => theme.fg("thinkingText", text),
+				italic: true,
+			});
+			rows.push(...markdown.render(width));
+		}
+		return rows;
+	}
+
+	/** Render completed prose rather than an earlier thinking row under emergency viewport pressure. */
+	renderTranscriptBlockEmergencyRow(width: number): string | undefined {
+		if (!this.#transcriptBlockFinalized) return undefined;
+		return this.#emergencyText?.render(width)[0];
+	}
+
 	getTranscriptBlockVersion(): number {
 		return this.#blockVersion;
 	}
@@ -446,42 +607,26 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	/**
-	 * Render a turn-ending provider error inline. Collapsed (default), it drops
-	 * blank lines, clamps the line count to {@link MAX_TRANSCRIPT_ERROR_LINES},
-	 * and width-truncates each line so a pathological body — e.g. the HTML page a
-	 * proxy returns on a 502 — can't flood the transcript, appending a dim
-	 * `ctrl+o`/expand hint when lines were hidden. Expanded (via
-	 * {@link setExpanded}), it renders the full body — tabs replaced, blank lines
-	 * preserved — letting {@link Text} word-wrap each line to the render width so
-	 * the complete message is reachable. Mirrors {@link ErrorBannerComponent}.
+	 * Render a turn-ending provider error inline, wrapped to the render width.
+	 * Collapsed (default), the block keeps {@link MAX_TRANSCRIPT_ERROR_ROWS}
+	 * wrapped rows and ends with a dim `ctrl+o`/expand hint when rows were cut,
+	 * so a pathological body — e.g. the HTML page a proxy returns on a 502 —
+	 * can't flood the transcript. Expanded (via {@link setExpanded}), every row
+	 * is rendered so the complete message is reachable. Mirrors
+	 * {@link ErrorBannerComponent}. The caller owns the separating Spacer.
 	 */
 	#appendErrorBlock(message: string): void {
-		if (this.#errorExpanded) {
-			const [first = "Unknown error", ...rest] = replaceTabs(message.replace(/\s+$/, "")).split("\n");
-			this.#contentContainer.addChild(new Text(theme.fg("error", `Error: ${first}`), 1, 0));
-			for (const line of rest) {
-				this.#contentContainer.addChild(new Text(theme.fg("error", `  ${line}`), 1, 0));
-			}
-			return;
-		}
-		const total = message.split("\n").filter(l => l.trim()).length;
-		const lines = getPreviewLines(message, MAX_TRANSCRIPT_ERROR_LINES, TRUNCATE_LENGTHS.LINE);
-		if (lines.length === 0) lines.push("Unknown error");
-		// The caller owns the separating Spacer; adding one here doubled the gap.
-		this.#contentContainer.addChild(new Text(theme.fg("error", `Error: ${lines[0]}`), 1, 0));
-		for (const line of lines.slice(1)) {
-			this.#contentContainer.addChild(new Text(theme.fg("error", `  ${line}`), 1, 0));
-		}
-		if (total > lines.length) {
-			const hidden = total - lines.length;
-			this.#contentContainer.addChild(
-				new Text(
-					theme.fg("dim", `  … +${hidden} more line${hidden === 1 ? "" : "s"} (${expandKeyHint()} to expand)`),
-					1,
-					0,
-				),
-			);
-		}
+		const maxRows = this.#errorExpanded ? Number.POSITIVE_INFINITY : MAX_TRANSCRIPT_ERROR_ROWS;
+		this.#contentContainer.addChild(
+			new WidthAwareText(
+				contentWidth =>
+					formatErrorBlock(message, contentWidth, maxRows, (line, index) =>
+						theme.fg("error", index === 0 ? `Error: ${line}` : line),
+					),
+				1,
+				0,
+			),
+		);
 	}
 
 	/** Toggle rendering for assistant-native and tool-result images. */
@@ -750,6 +895,7 @@ export class AssistantMessageComponent extends Container {
 
 		// Clear content container
 		this.#contentContainer.clear();
+		this.#emergencyText = undefined;
 		this.#thinkingDots = undefined;
 		this.#hasTruncatableError = false;
 
@@ -779,6 +925,7 @@ export class AssistantMessageComponent extends Container {
 				const mdOptions = this.#textColorTransform ? { color: this.#textColorTransform } : undefined;
 				const md = new Markdown(trimmed, 1, 0, getMarkdownTheme(), mdOptions, 0);
 				this.#contentContainer.addChild(md);
+				this.#emergencyText = md;
 				captureItems?.push({ md, contentIndex: i, blockType: "text", lastText: trimmed });
 				hasRenderedContent = true;
 			} else if (content.type === "thinking" && resolveThinkingDisplay(content, this.proseOnlyThinking).visible) {

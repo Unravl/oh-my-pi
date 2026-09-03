@@ -19,7 +19,8 @@ import { COUNCIL_TASK_CHAR_LIMIT } from "@oh-my-pi/pi-coding-agent/council/schem
 import type { EffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import * as subagents from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import * as git from "@oh-my-pi/pi-coding-agent/utils/git";
+import type { VcsRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
 import reviewLens from "../src/prompts/council/lens.md" with { type: "text" };
 import memberTaskTemplate from "../src/prompts/council/member-task.md" with { type: "text" };
@@ -176,7 +177,7 @@ beforeEach(() => {
 	modelResolverSpy = spyOn(modelResolver, "resolveCliModel").mockImplementation(options =>
 		resolved(options.cliModel ?? ""),
 	);
-	spyOn(git.repo, "root").mockResolvedValue(cwd);
+	spyOn(vcs, "repo").mockReturnValue({ root: () => cwd } as unknown as VcsRepo);
 	publicationSpy = spyOn(publication, "resolveCouncilPublicationTarget").mockResolvedValue(publicationTarget);
 	instructionsSpy = spyOn(instructions, "captureCouncilInstructionSnapshot").mockResolvedValue(instructionSnapshot);
 	policySpy = spyOn(subagents, "resolveEffectiveSubagentPolicy").mockImplementation(
@@ -634,9 +635,9 @@ describe("council dispatch preflight", () => {
 		const realpath = spyOn(fsPromises, "realpath");
 		// `git rev-parse` spawns a subprocess, so it is the probe most likely to straddle a
 		// cancellation: the second `realpath` and everything behind it must never start.
-		spyOn(git.repo, "root").mockImplementation(async () => {
+		spyOn(vcs, "repo").mockImplementation(() => {
 			controller.abort();
-			return cwd;
+			return { root: () => cwd } as unknown as VcsRepo;
 		});
 
 		const failure = await preflightCouncilDispatch(host(), "Change auth", { signal: controller.signal }).then(
@@ -702,7 +703,7 @@ describe("council dispatch preflight", () => {
 	it("pins every child cwd and instruction capture to the canonical root when the session starts nested", async () => {
 		const repoRoot = fs.realpathSync(path.resolve(cwd, "../.."));
 		const nestedHost = host({ cwd });
-		spyOn(git.repo, "root").mockResolvedValueOnce(repoRoot);
+		spyOn(vcs, "repo").mockReturnValueOnce({ root: () => repoRoot } as unknown as VcsRepo);
 		// The plan root is the session cache, so a nested checkout changes the discovered repository
 		// root without moving the publication target off `local://`.
 		publicationSpy.mockResolvedValueOnce(publicationTarget);

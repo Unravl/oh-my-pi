@@ -7,12 +7,11 @@
  * provider-facing compatibility wrapper and model/provider gating.
  */
 
-import { isDeepseekModelIdOrName } from "@oh-my-pi/pi-catalog/identity";
-
 import { createInbandScanner } from "../dialect/factory";
 import { QwenXmlInbandScanner } from "../dialect/qwen-xml";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent, InbandScanner, InbandTool } from "../dialect/types";
+import type { Model } from "../types";
 
 export interface HealedToolCall {
 	readonly id: string;
@@ -208,6 +207,7 @@ export class StreamMarkupHealing {
 					break;
 				case "thinkingStart":
 				case "thinkingEnd":
+				case "impliedThinkingEnd": // never emitted: the thinking scanner runs without `impliedOpen`
 				case "toolStart":
 				case "toolArgDelta":
 					break;
@@ -226,7 +226,6 @@ export function modelMayLeakKimiToolCalls(provider: string, modelId: string): bo
 	if (provider === "kimi-code" || provider === "moonshot") return true;
 	return /kimi[-/_.]?k2/i.test(modelId);
 }
-
 /**
  * Pick the leaked-markup healer for an OpenAI-compatible / Ollama visible-text
  * stream. Kimi chat-template tokens and DeepSeek DSML envelopes need their
@@ -239,8 +238,20 @@ export function modelMayLeakKimiToolCalls(provider: string, modelId: string): bo
  * not by the provider id a user configures, and a proxy in front of a leaking
  * upstream carries an arbitrary id (`litellm`, `my-gateway`, …).
  */
-export function getStreamMarkupHealingPattern(provider: string, modelId: string): StreamMarkupHealingPattern {
-	if (modelMayLeakKimiToolCalls(provider, modelId)) return "kimi";
-	if (isDeepseekModelIdOrName(modelId)) return "dsml";
+export function getStreamMarkupHealingPattern(model: Model<"ollama-chat">): StreamMarkupHealingPattern;
+export function getStreamMarkupHealingPattern(provider: string, modelId: string): StreamMarkupHealingPattern;
+export function getStreamMarkupHealingPattern(
+	modelOrProvider: Model<"ollama-chat"> | string,
+	maybeModelId?: string,
+): StreamMarkupHealingPattern {
+	if (typeof modelOrProvider === "string") {
+		const provider = modelOrProvider;
+		const modelId = maybeModelId ?? "";
+		if (modelMayLeakKimiToolCalls(provider, modelId)) return "kimi";
+		if (modelId.toLowerCase().includes("deepseek")) return "dsml";
+		return "thinking";
+	}
+	if (modelOrProvider.identity.class === "kimi") return "kimi";
+	if (modelOrProvider.identity.class === "deepseek") return "dsml";
 	return "thinking";
 }

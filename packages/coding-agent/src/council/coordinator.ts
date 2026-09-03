@@ -1206,8 +1206,8 @@ export class CouncilCoordinator {
 		// or for the finding-id namespace, both of which `stats.ts` keys by roster index.
 		const rosterIndices = round.members.map(member => roster.findIndex(entry => entry.order === member.order));
 		const ledger: RoundLedger = {
-			reports: new Array(round.members.length),
-			failures: new Array(round.members.length),
+			reports: Array.from({ length: round.members.length }),
+			failures: Array.from({ length: round.members.length }),
 			slots: rosterIndices.map(index => index + 1),
 		};
 		const globalSlotFor = (position: number): number => (roundNumber - 1) * roster.length + rosterIndices[position]!;
