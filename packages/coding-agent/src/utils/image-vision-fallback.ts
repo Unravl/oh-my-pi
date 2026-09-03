@@ -1,15 +1,17 @@
 /**
- * Vision fallback for text-only models. When a user attaches an image to a model
- * that cannot accept image input, this:
+ * Vision-role description of attached images. When `images.describeMode` is
+ * `auto` (text-only active model) or `always`, this:
  *  1. saves each image under the session `local://` root (for later analysis), and
  *  2. asks a vision-capable model to describe it and injects that description as
- *     a text block in place of the image:
+ *     a text block:
  *
  *     <image path="local://image-<hash>.png">
  *     <description>
  *     </image>
  *
- * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
+ * Without this the provider layer drops the image entirely for text-only models
+ * (NON_VISION_IMAGE_PLACEHOLDER). A vision-capable active model still receives
+ * the pixels; the description is a hidden companion, not a replacement.
  */
 import * as path from "node:path";
 import {
@@ -42,7 +44,7 @@ const DESCRIPTION_UNAVAILABLE_NOTE =
 export type VisionFallbackRegistry = Pick<ModelRegistry, "getAvailable" | "getApiKey" | "resolver">;
 
 export interface DescribeAttachedImagesDeps {
-	/** Active (text-only) model the prompt is destined for. */
+	/** Active model the prompt is destined for. */
 	activeModel: Model<Api>;
 	modelRegistry: VisionFallbackRegistry;
 	settings: Settings;
@@ -96,11 +98,14 @@ function formatImageBlock(localUrl: string, description: string): string {
 }
 
 /**
- * Resolve a vision-capable model, mirroring the inspect_image priority
- * (`@vision` → `@default` → active → first image-capable available), but
- * never returning a text-only model.
+ * Resolve a vision-capable model for an attach-time description oneshot.
+ *
+ * `images.describeMode: always` uses only `@vision` so a vision-capable chat
+ * model cannot silently stand in for an unassigned vision role.
+ * `auto` keeps the inspect_image fallback chain (`@vision` → `@default` →
+ * active → first image-capable).
  */
-function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
+export function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
 	const available = deps.modelRegistry.getAvailable();
 	if (available.length === 0) return undefined;
 	const preferences = getModelMatchPreferences(deps.settings);
@@ -110,6 +115,9 @@ function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | unde
 		const model = resolveModelFromString(expanded, available, preferences);
 		return model?.input.includes("image") ? model : undefined;
 	};
+	if (deps.settings.get("images.describeMode") === "always") {
+		return resolvePattern("@vision");
+	}
 	return (
 		resolvePattern("@vision") ??
 		resolvePattern("@default") ??

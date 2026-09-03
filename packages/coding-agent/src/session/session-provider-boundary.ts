@@ -13,8 +13,9 @@ import type { LocalProtocolOptions } from "../internal-urls";
 import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
+import { shouldDescribeAttachedImages } from "../utils/image-describe-mode";
 import { normalizeModelContextImages } from "../utils/image-loading";
-import { describeAttachedImagesForTextModel } from "../utils/image-vision-fallback";
+import { describeAttachedImagesForTextModel, resolveVisionModel } from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "./blob-store";
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
@@ -23,7 +24,6 @@ import type { SessionManager } from "./session-manager";
 
 type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
 
-/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -38,6 +38,7 @@ export interface SessionProviderBoundaryHost {
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	obfuscator: SecretObfuscator | undefined;
+	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Owns the transformations at the session/provider boundary. */
@@ -220,34 +221,27 @@ export class SessionProviderBoundary {
 		return normalizeModelContextImages(images, { model: this.#host.model() });
 	}
 
-	/** Builds a hidden vision-model description for attachments sent to a text-only model. */
+	/** Builds a hidden vision-role description for attached images. */
 	async buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
 	): Promise<CustomMessage | undefined> {
 		const model = this.#host.model();
-		const shouldDescribe =
-			!!model &&
-			!model.input.includes("image") &&
-			!this.#host.settings.get("images.blockImages") &&
-			this.#host.settings.get("images.describeForTextModels");
+		const shouldDescribe = shouldDescribeAttachedImages({ settings: this.#host.settings, model });
 		if (!shouldDescribe || !model) return undefined;
+		const describeDeps = {
+			activeModel: model,
+			modelRegistry: this.#host.modelRegistry,
+			settings: this.#host.settings,
+			localProtocolOptions: this.#host.localProtocolOptions(),
+			activeModelString: formatModelString(model),
+			telemetryConfig: this.#host.agent.telemetry,
+			sessionId: this.#host.sessionId(),
+		};
 
 		let blocks: TextContent[];
 		try {
-			blocks = await describeAttachedImagesForTextModel(
-				normalizedImages,
-				{
-					activeModel: model,
-					modelRegistry: this.#host.modelRegistry,
-					settings: this.#host.settings,
-					localProtocolOptions: this.#host.localProtocolOptions(),
-					activeModelString: formatModelString(model),
-					telemetryConfig: this.#host.agent.telemetry,
-					sessionId: this.#host.sessionId(),
-				},
-				signal,
-			);
+			blocks = await describeAttachedImagesForTextModel(normalizedImages, describeDeps, signal);
 		} catch (error) {
 			logger.warn("image attachment vision fallback failed; image left undescribed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -255,6 +249,28 @@ export class SessionProviderBoundary {
 			return undefined;
 		}
 		if (blocks.length === 0) return undefined;
+
+		if (this.#host.settings.get("images.describeMode") === "always") {
+			const visionModel = resolveVisionModel(describeDeps);
+			if (visionModel) {
+				const label = formatModelString(visionModel);
+				const count = blocks.length;
+				this.#host.emitNotice?.(
+					"info",
+					count === 1
+						? `Vision role ${label} described 1 image.`
+						: `Vision role ${label} described ${count} images.`,
+					"images",
+				);
+			} else {
+				this.#host.emitNotice?.(
+					"warning",
+					"images.describeMode is always, but modelRoles.vision is unset or not vision-capable.",
+					"images",
+				);
+			}
+		}
+
 		return {
 			role: "custom",
 			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,

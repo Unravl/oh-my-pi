@@ -69,7 +69,7 @@ export const MAGIC_KEYWORD_NOTICE_TYPES: Record<string, true> = {
 	"workflow-notice": true,
 };
 
-/** Hidden companion carrying vision descriptions for a text-only model. */
+/** Hidden companion carrying vision-role descriptions of attached images. */
 export const IMAGE_ATTACHMENT_DESCRIPTION_TYPE = "image-attachment-description";
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */

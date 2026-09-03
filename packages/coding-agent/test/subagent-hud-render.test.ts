@@ -303,6 +303,90 @@ describe("subagent HUD lines", () => {
 		}
 		expect(out).toContain("2 more running");
 	});
+
+	it("renders resolved model badge and suffixes with ++ when advised", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+
+		const out = render([
+			makeSession({
+				id: "ScoutAgent",
+				agent: "scout",
+				description: "Investigate performance",
+				progress: makeProgress({
+					id: "ScoutAgent",
+					agent: "scout",
+					resolvedModel: "anthropic/claude-opus:high",
+					advisor: true,
+				}),
+			}),
+			makeSession({
+				id: "SonicAgent",
+				agent: "sonic",
+				description: "Run fast edits",
+				progress: makeProgress({
+					id: "SonicAgent",
+					agent: "sonic",
+					resolvedModel: "google/gemini-2.5-flash",
+					advisor: false,
+				}),
+			}),
+		]);
+
+		expect(out).toContain("ScoutAgent");
+		expect(out).toMatch(/ScoutAgent.*scout.*: Investigate performance · anthropic\/claude-opus:high\+\+/);
+		expect(out).toContain("SonicAgent");
+		expect(out).toMatch(/SonicAgent.*sonic.*: Run fast edits · google\/gemini-2\.5-flash/);
+		expect(out).not.toContain("google/gemini-2.5-flash++");
+	});
+
+	it("hides the resolved model badge when task.showResolvedModelBadge is disabled", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		Settings.instance.override("task.showResolvedModelBadge", false);
+
+		const out = render([
+			makeSession({
+				id: "ScoutAgent",
+				agent: "scout",
+				description: "Investigate performance",
+				progress: makeProgress({
+					id: "ScoutAgent",
+					agent: "scout",
+					resolvedModel: "anthropic/claude-opus:high",
+					advisor: true,
+				}),
+			}),
+		]);
+
+		expect(out).toContain("ScoutAgent");
+		expect(out).toMatch(/ScoutAgent.*scout.*: Investigate performance/);
+		expect(out).not.toContain("anthropic/claude-opus");
+		expect(out).not.toContain("++");
+		Settings.instance.clearOverride("task.showResolvedModelBadge");
+	});
+
+	it("middle-truncates long resolved model names without clipping the ++ marker", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+
+		const longModel = "very-long-provider-name-with-subdomain/ultra-deep-reasoning-model-v4-super-preview:high";
+		const out = render([
+			makeSession({
+				id: "Worker",
+				description: "Heavy computation",
+				progress: makeProgress({
+					id: "Worker",
+					resolvedModel: longModel,
+					advisor: true,
+				}),
+			}),
+		]);
+
+		expect(out).toContain("Worker: Heavy computation");
+		expect(out).toContain("++");
+		expect(out).toContain("…");
+	});
 });
 
 describe("InteractiveMode subagent observer UI sync", () => {

@@ -1107,15 +1107,28 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	// Legacy boolean kept only for back-compat migration to `images.describeMode`
+	// (see config/settings.ts). Hidden from UI.
 	"images.describeForTextModels": {
 		type: "boolean",
 		default: true,
+	},
+
+	"images.describeMode": {
+		type: "enum",
+		values: ["auto", "always", "off"] as const,
+		default: "auto",
 		ui: {
 			tab: "model",
 			group: "Vision",
-			label: "Describe Images for Text Models",
+			label: "Describe Attached Images",
 			description:
-				"When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it",
+				"When an image is attached, save it under local:// and inject a description from the vision-role model as a hidden companion. 'auto' does this only for models without native image input; 'always' also runs it when the active model can see images (the pixels still go to that model); 'off' never does.",
+			options: [
+				{ value: "auto", label: "Auto (text-only models)" },
+				{ value: "always", label: "Always (vision role)" },
+				{ value: "off", label: "Off" },
+			],
 		},
 	},
 

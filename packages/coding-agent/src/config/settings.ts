@@ -41,6 +41,7 @@ import { AgentStorage } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction-methods";
 import { AUTO_IMAGE_PROVIDER_ORDER, isImageProviderId } from "../tools/image-providers";
 import { type EditMode, normalizeEditMode } from "../utils/edit-mode";
+import { IMAGE_DESCRIBE_MODES } from "../utils/image-describe-mode";
 import { INSPECT_IMAGE_MODES } from "../utils/inspect-image-mode";
 import { isSearchProviderId, SEARCH_PROVIDER_ORDER } from "../web/search/types";
 import {
@@ -1737,6 +1738,36 @@ export class Settings {
 			delete target.enabled;
 			delete raw["inspect_image.enabled"];
 			delete raw["inspect_image.mode"];
+		}
+
+		// images.describeForTextModels (boolean) -> images.describeMode (enum).
+		// Explicit user choices are preserved: true -> "auto", false -> "off".
+		// Configs with no legacy key get the new "auto" default. Handles nested
+		// and quoted-dotted sources; the target is always the nested form.
+		const imagesObj = isRecord(raw.images) ? (raw.images as Record<string, unknown>) : undefined;
+		const legacyDescribeForTextModels =
+			typeof imagesObj?.describeForTextModels === "boolean"
+				? imagesObj.describeForTextModels
+				: typeof raw["images.describeForTextModels"] === "boolean"
+					? (raw["images.describeForTextModels"] as boolean)
+					: undefined;
+		if (legacyDescribeForTextModels !== undefined) {
+			if (!imagesObj) {
+				raw.images = {};
+			}
+			const target = raw.images as Record<string, unknown>;
+			const flatMode = raw["images.describeMode"];
+			if (target.describeMode === undefined) {
+				target.describeMode =
+					typeof flatMode === "string" && (IMAGE_DESCRIBE_MODES as readonly string[]).includes(flatMode)
+						? flatMode
+						: legacyDescribeForTextModels
+							? "auto"
+							: "off";
+			}
+			delete target.describeForTextModels;
+			delete raw["images.describeForTextModels"];
+			delete raw["images.describeMode"];
 		}
 
 		// task.isolation.enabled (boolean) -> task.isolation.mode (enum)

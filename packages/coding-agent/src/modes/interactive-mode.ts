@@ -125,7 +125,15 @@ import type { ConfiguredThinkingLevel } from "../thinking";
 import { tinyTitleClient } from "../tiny/title-client";
 import type { LspStartupServerInfo } from "../tools";
 import { normalizeLocalScheme, resolveToCwd } from "../tools/path-utils";
-import { formatMoreItems, replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../tools/render-utils";
+import {
+	ADVISOR_MARKER,
+	formatMoreItems,
+	replaceTabs,
+	shortenPath,
+	TRUNCATE_LENGTHS,
+	truncateMiddleToWidth,
+	truncateToWidth,
+} from "../tools/render-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import {
 	formatPhaseDisplayName,
@@ -506,6 +514,7 @@ const DEFERRED_PREVIEW_VIEWPORT_FRACTION = 0.4;
 const MODEL_CYCLE_TRACK_CLEAR_MS = 4000;
 
 const SUBAGENT_OBSERVER_UI_COALESCE_MS = 100;
+const MODEL_BADGE_WIDTH = 30;
 
 /**
  * Build the anchored subagent HUD block: a bold accent "Subagents" header plus
@@ -536,13 +545,28 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 				const role = session.agent ?? session.progress?.agent;
 				const badge = agentTypeBadge(role, theme);
 				let line = `${dot} ${theme.fg("accent", theme.bold(displayId))}${badge}`;
+				const resolvedModel = session.progress?.resolvedModel;
+				const showBadge = !isSettingsInitialized() || settings.get("task.showResolvedModelBadge") !== false;
+				let modelBadge = "";
+				if (resolvedModel && showBadge) {
+					const marker = session.progress?.advisor === true ? ADVISOR_MARKER : "";
+					const model = truncateMiddleToWidth(
+						replaceTabs(sanitizeText(resolvedModel)),
+						MODEL_BADGE_WIDTH - marker.length,
+					);
+					modelBadge = `${theme.sep.dot}${theme.fg("dim", `${model}${marker}`)}`;
+				}
 				const description = session.description?.trim() || session.progress?.description?.trim();
 				const distinctDescription =
 					description && !labelEchoesHandle(session.id, description) ? description : undefined;
 				if (distinctDescription) {
 					const budget = Math.max(
 						TRUNCATE_LENGTHS.SHORT,
-						columns - visibleWidth(displayId) - visibleWidth(Bun.stripANSI(badge)) - 10,
+						columns -
+							visibleWidth(displayId) -
+							visibleWidth(Bun.stripANSI(badge)) -
+							visibleWidth(Bun.stripANSI(modelBadge)) -
+							10,
 					);
 					const formatted = replaceTabs(distinctDescription).replace(/\s*[\r\n]+\s*/g, " ↵ ");
 					line += `${theme.fg("accent", ":")} ${theme.fg("accent", truncateToWidth(formatted, budget))}`;
@@ -551,10 +575,19 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 					// the inline task rows when a row has no label.
 					const taskPreview = session.progress?.task?.trim();
 					if (taskPreview && !labelEchoesHandle(session.id, taskPreview)) {
+						const budget = Math.max(
+							TRUNCATE_LENGTHS.SHORT,
+							columns -
+								visibleWidth(displayId) -
+								visibleWidth(Bun.stripANSI(badge)) -
+								visibleWidth(Bun.stripANSI(modelBadge)) -
+								10,
+						);
 						const formatted = replaceTabs(taskPreview).replace(/\s*[\r\n]+\s*/g, " ↵ ");
-						line += ` ${theme.fg("muted", truncateToWidth(formatted, TRUNCATE_LENGTHS.SHORT))}`;
+						line += ` ${theme.fg("muted", truncateToWidth(formatted, budget))}`;
 					}
 				}
+				line += modelBadge;
 				return line;
 			},
 		},
