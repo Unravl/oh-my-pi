@@ -52,6 +52,44 @@ const CODEX_REMOTE_COMPACTION = {
 	v2StreamingEnabled: true,
 } as const;
 
+/**
+ * Curated Codex seed for `gpt-6-astra` ("GPT-6 Astra"). The Codex backend does
+ * not advertise this SKU yet, so discovery synthesizes it: the bundled catalog
+ * must resolve it offline and the live authoritative path must keep it.
+ * Transport-only fields here; model policy (pricing, thinking, compat) is
+ * rule-owned and resolved via `resolveModelPolicy`/`buildModel` at build time.
+ */
+export const CODEX_CURATED_FALLBACK_MODELS: readonly ModelSpec<"openai-codex-responses">[] = [
+	{
+		id: "gpt-6-astra",
+		name: "GPT-6 Astra",
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		baseUrl: CODEX_BASE_URL,
+		reasoning: true,
+		input: ["text", "image"],
+		// Subscription Codex pricing is rule-owned (`providers/openai-codex.kdl`
+		// cost-patch) and corrected at build time.
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		remoteCompaction: CODEX_REMOTE_COMPACTION,
+		contextWindow: 272_000,
+		maxTokens: 128_000,
+	},
+];
+
+/**
+ * Append curated Codex fallback rows missing from a discovery list.
+ * Backend-advertised rows always win: an id already present is never replaced
+ * or duplicated.
+ */
+export function ensureCodexCuratedModels(
+	models: readonly ModelSpec<"openai-codex-responses">[],
+): ModelSpec<"openai-codex-responses">[] {
+	const ids = new Set(models.map(model => model.id));
+	if (CODEX_CURATED_FALLBACK_MODELS.every(model => ids.has(model.id))) return [...models];
+	return [...models, ...CODEX_CURATED_FALLBACK_MODELS.filter(model => !ids.has(model.id))];
+}
+
 const codexReasoningPresetSchema = type({
 	"effort?": "unknown",
 });
@@ -253,7 +291,7 @@ function normalizeCodexModels(payload: unknown, baseUrl: string): ModelSpec<"ope
 		return left.model.id.localeCompare(right.model.id);
 	});
 
-	return normalized.map(item => item.model);
+	return ensureCodexCuratedModels(normalized.map(item => item.model));
 }
 
 /** Ids of the bundled Codex catalog, consulted once per discovery run. */

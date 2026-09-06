@@ -1,7 +1,7 @@
 import { once } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../build";
 import { apiRouteFor } from "../compat/behavior";
-import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
+import { type CodexModelDiscoveryResult, ensureCodexCuratedModels, fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
@@ -87,7 +87,11 @@ function unionCodexModels(
 			if (!byId.has(model.id)) byId.set(model.id, model);
 		}
 	}
-	return [...byId.values()];
+	// Per-account fetches already carry the curated seed via
+	// `normalizeCodexModels`; re-apply here so any union input lacking it
+	// (including a backend that never advertises the SKU) still surfaces the
+	// row exactly once, with backend-advertised rows winning.
+	return ensureCodexCuratedModels([...byId.values()]);
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@ import { buildModel } from "../src/build";
 import { isRetiredProvider } from "../src/compat/behavior";
 import { collapseVariants } from "../src/compat/collapse";
 import { ANTIGRAVITY_PRIMARY_ENDPOINT, fetchAntigravityDiscoveryModels } from "../src/discovery/antigravity";
+import { CODEX_CURATED_FALLBACK_MODELS } from "../src/discovery/codex";
 import { buildGitLabDuoWorkflowFallbackModel } from "../src/discovery/gitlab-duo-workflow";
 import { createModelManager } from "../src/model-manager";
 import prevModelsJson from "../src/models.json" with { type: "json" };
@@ -583,6 +584,11 @@ async function generateModels() {
 	// Daybreak is separately provisioned and absent from stencil.so. Keep its
 	// documented aliases and current Cyber snapshot in every generated bundle.
 	allModels.push(...OPENAI_DAYBREAK_CURATED_FALLBACK_MODELS);
+	// Seed GPT-6 Astra on the Codex provider. The Codex backend does not
+	// advertise this SKU yet, so endpoint discovery misses it; the curated seed
+	// keeps fresh installs resolvable offline. A live backend row for the same
+	// id is preserved by the runtime union path.
+	allModels.push(...CODEX_CURATED_FALLBACK_MODELS);
 	// Seed Anthropic models that are live on the first-party API or in limited
 	// release but that stencil.so has not catalogued yet (e.g. Claude Fable 5 /
 	// Mythos 5). Deduped behind upstream entries; metadata is pinned in

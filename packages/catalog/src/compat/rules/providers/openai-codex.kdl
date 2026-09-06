@@ -30,7 +30,8 @@ provider "openai-codex" {
 		}
 	}
 	class "openai" {
-		revision ">=5.3 <5.7" {
+		// GPT-5.3+ (including GPT-6) rides the effort wire generation.
+		revision ">=5.3" {
 			thinking-mode "effort"
 		}
 		// gpt-5.4 wire generation: `reasoning.context: "all_turns"` and
@@ -69,9 +70,9 @@ provider "openai-codex" {
 				}
 			}
 		}
-		// First-party GPT-5 Responses SKUs support the freeform apply_patch
-		// custom tool with a Lark grammar.
-		revision ">=5 <6" {
+		// First-party GPT-5+ Responses SKUs (including GPT-6) support the
+		// freeform apply_patch custom tool with a Lark grammar.
+		revision ">=5" {
 			apply-patch-tool-type "freeform"
 		}
 	}
