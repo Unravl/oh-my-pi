@@ -151,7 +151,7 @@ function requireStorageSession(
 		);
 	}
 	const localSessionId = requireIdentity(session.localProtocolOptions.getSessionId?.(), "localProtocolOptions");
-	const managerSessionId = requireIdentity(session.sessionManager.getSessionId(), "sessionManager");
+	const managerSessionId = requireIdentity(session.sessionManager.getSessionId?.(), "sessionManager");
 	if (localSessionId !== managerSessionId) {
 		throw new CouncilStorageError(
 			"COUNCIL_STORAGE_UNAVAILABLE",
@@ -785,7 +785,7 @@ export class CouncilStorage {
 			this.#session.localProtocolOptions.getSessionId?.(),
 			"localProtocolOptions",
 		);
-		const managerSessionId = requireIdentity(this.#session.sessionManager.getSessionId(), "sessionManager");
+		const managerSessionId = requireIdentity(this.#session.sessionManager.getSessionId?.(), "sessionManager");
 		if (localSessionId !== this.#session.sessionId || managerSessionId !== this.#session.sessionId) {
 			throw new CouncilStorageError(
 				"COUNCIL_STORAGE_UNAVAILABLE",

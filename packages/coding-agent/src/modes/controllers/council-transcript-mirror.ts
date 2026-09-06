@@ -274,8 +274,6 @@ export class CouncilTranscriptMirror {
 				// No snapshot store or edit clipboard: those are Main's session registers, and the
 				// council roster is read-only, so nothing here renders a hashline edit preview.
 				showImages: settings.get("terminal.showImages"),
-				editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
-				editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 			},
 			this.#ctx.viewSession.getToolByName(toolName),
 			this.#ctx.ui,
