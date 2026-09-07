@@ -4,16 +4,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import {
-	CODEX_CURATED_FALLBACK_MODELS,
-	ensureCodexCuratedModels,
-	fetchCodexModels,
-} from "@oh-my-pi/pi-catalog/discovery/codex";
+import { fetchCodexModels } from "@oh-my-pi/pi-catalog/discovery/codex";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -70,7 +65,7 @@ describe("Codex model discovery", () => {
 
 		expect(capturedHeaders?.get("version")).toBe("0.99.0");
 		expect(result?.etag).toBe("models-v1");
-		expect(result?.models).toHaveLength(2);
+		expect(result?.models).toHaveLength(1);
 		expect(result?.models[0]).toMatchObject({
 			id: "gpt-5.5",
 			provider: "openai-codex",
@@ -255,10 +250,9 @@ describe("Codex model discovery", () => {
 			expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 			expect(model.contextWindow).toBe(272_000);
 			const builtModel = buildModel(model);
-			// Codex credits keep this base rate and do not charge for cache
-			// writes; unlike the API card, there is no long-context tier. The
-			// default window stays at the deployment-advertised 272K; the
-			// 1.05M documented window is the `/extended-context` maximum.
+			// Codex credits have no long-context pricing tier. Catalog composition
+			// retains the standard window; the registry expands it only when
+			// extended context is enabled.
 			expect(builtModel.cost).toEqual({ input: 10, output: 50, cacheRead: 1, cacheWrite: 0 });
 			expect(builtModel.serviceTierCost).toEqual({ flex: 0.5, priority: 2.5 });
 			expect(builtModel).toMatchObject({
@@ -388,7 +382,7 @@ describe("Codex model discovery", () => {
 				"online",
 			);
 
-			expect(result.models.map(model => model.id)).toEqual(["gpt-5.3-codex-spark", "gpt-6-astra"]);
+			expect(result.models.map(model => model.id)).toEqual(["gpt-5.3-codex-spark"]);
 			expect(result.models[0]).toMatchObject({
 				contextWindow: 128_000,
 				maxTokens: 128_000,
@@ -439,12 +433,7 @@ describe("Codex model discovery", () => {
 				"online",
 			);
 
-			expect(result.models.map(model => model.id).sort()).toEqual([
-				"gpt-5.6-luna",
-				"gpt-5.6-sol",
-				"gpt-5.6-terra",
-				"gpt-6-astra",
-			]);
+			expect(result.models.map(model => model.id).sort()).toEqual(["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"]);
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
@@ -821,7 +810,7 @@ describe("Codex model discovery", () => {
 			fetchFn,
 		});
 		// No bundled `gpt-9.9-mystery` entry, so no phantom plain route is made up.
-		expect(result?.models.map(model => model.id)).toEqual(["gpt-9.9-mystery-wm", "gpt-6-astra"]);
+		expect(result?.models.map(model => model.id)).toEqual(["gpt-9.9-mystery-wm"]);
 	});
 
 	it("leaves a non-worker slug untouched by the worker-mapping rule", async () => {
@@ -849,169 +838,6 @@ describe("Codex model discovery", () => {
 			clientVersion: "0.99.0",
 			fetchFn,
 		});
-		expect(result?.models.map(model => model.id)).toEqual(["gpt-5.6-luna", "gpt-6-astra"]);
-	});
-
-	it("rides the 5.4+ wire generation for GPT-6 on the Codex transport", () => {
-		const spec = {
-			id: "gpt-6-astra",
-			name: "GPT-6 Astra",
-			provider: "openai-codex",
-			api: "openai-codex-responses",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 128_000,
-			remoteCompaction: {
-				enabled: true,
-				api: "openai-codex-responses",
-				v2StreamingEnabled: true,
-			},
-		} satisfies ModelSpec<"openai-codex-responses">;
-		const model = buildModel(spec);
-		expect(model.thinking?.mode).toBe("effort");
-		expect(model.compat.supportsAllTurnsReasoningContext).toBe(true);
-		expect(model.compat.supportsReasoningSummary).not.toBe(false);
-		expect(model.applyPatchToolType).toBe("freeform");
-		expect(model.compat.harmonyLeakMitigation).toBe(true);
-	});
-
-	it("appends the curated gpt-6-astra seed exactly once when discovery omits it", () => {
-		const result = ensureCodexCuratedModels([]);
-		expect(result.map(model => model.id)).toEqual(["gpt-6-astra"]);
-		expect(result[0]).toMatchObject({
-			id: "gpt-6-astra",
-			name: "GPT-6 Astra",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			remoteCompaction: {
-				enabled: true,
-				api: "openai-codex-responses",
-				v2StreamingEnabled: true,
-			},
-			contextWindow: 272_000,
-			maxTokens: 128_000,
-		});
-	});
-
-	it("keeps the backend gpt-6-astra row when advertised, without duplicating", () => {
-		const seed = CODEX_CURATED_FALLBACK_MODELS[0];
-		if (!seed) throw new Error("Expected curated gpt-6-astra seed");
-		const backend = { ...seed, name: "Custom Astra" };
-		const result = ensureCodexCuratedModels([backend]);
-		expect(result).toHaveLength(1);
-		expect(result[0]?.name).toBe("Custom Astra");
-	});
-
-	it("synthesizes gpt-6-astra in fetchCodexModels when the backend omits it", async () => {
-		const fetchFn: typeof fetch = Object.assign(
-			async () =>
-				new Response(
-					JSON.stringify({
-						models: [
-							{
-								slug: "gpt-5.5",
-								display_name: "GPT-5.5",
-								default_reasoning_level: "high",
-								supported_reasoning_levels: ["low", "high"],
-								input_modalities: ["text"],
-								supported_in_api: true,
-							},
-						],
-					}),
-				),
-			{ preconnect() {} },
-		);
-		const result = await fetchCodexModels({
-			accessToken: "test-token",
-			baseUrl: "https://codex.example/backend-api",
-			clientVersion: "0.99.0",
-			fetchFn,
-		});
-		const astras = result?.models.filter(model => model.id === "gpt-6-astra") ?? [];
-		expect(astras).toHaveLength(1);
-		expect(astras[0]?.name).toBe("GPT-6 Astra");
-	});
-
-	it("prefers the backend gpt-6-astra row in fetchCodexModels when advertised", async () => {
-		const fetchFn: typeof fetch = Object.assign(
-			async () =>
-				new Response(
-					JSON.stringify({
-						models: [
-							{
-								slug: "gpt-6-astra",
-								display_name: "Custom Astra",
-								context_window: 500_000,
-								default_reasoning_level: "high",
-								supported_reasoning_levels: ["low", "high"],
-								input_modalities: ["text", "image"],
-								supported_in_api: true,
-							},
-						],
-					}),
-				),
-			{ preconnect() {} },
-		);
-		const result = await fetchCodexModels({
-			accessToken: "test-token",
-			baseUrl: "https://codex.example/backend-api",
-			clientVersion: "0.99.0",
-			fetchFn,
-		});
-		const astras = result?.models.filter(model => model.id === "gpt-6-astra") ?? [];
-		expect(astras).toHaveLength(1);
-		expect(astras[0]).toMatchObject({ name: "Custom Astra", contextWindow: 500_000 });
-	});
-
-	it("unions the curated gpt-6-astra seed across accounts that omit it", async () => {
-		const fetchFn: typeof fetch = Object.assign(
-			async () =>
-				new Response(
-					JSON.stringify({
-						models: [
-							{
-								slug: "gpt-5.6-terra",
-								display_name: "GPT-5.6-Terra",
-								default_reasoning_level: "medium",
-								supported_reasoning_levels: ["low", "medium", "high"],
-								input_modalities: ["text", "image"],
-								supported_in_api: true,
-							},
-						],
-					}),
-				),
-			{ preconnect() {} },
-		);
-		const options = openaiCodexModelManagerOptions({
-			resolveAccounts: async () => [{ accessToken: "test-token" }],
-			fetch: fetchFn,
-		});
-		const models = await options.fetchDynamicModels?.();
-		const astras = models?.filter(model => model.id === "gpt-6-astra") ?? [];
-		expect(astras).toHaveLength(1);
-		expect(astras[0]?.provider).toBe("openai-codex");
-	});
-
-	it("resolves the bundled openai-codex/gpt-6-astra seed", () => {
-		const bundled = getBundledModel("openai-codex", "gpt-6-astra");
-		expect(bundled?.id).toBe("gpt-6-astra");
-		expect(bundled).toMatchObject({
-			name: "GPT-6 Astra",
-			api: "openai-codex-responses",
-			reasoning: true,
-			input: ["text", "image"],
-			contextWindow: 272_000,
-			maxTokens: 128_000,
-		});
-		const seed = CODEX_CURATED_FALLBACK_MODELS[0];
-		if (!seed) throw new Error("Expected curated gpt-6-astra seed");
-		expect(buildModel(seed).id).toBe("gpt-6-astra");
+		expect(result?.models.map(model => model.id)).toEqual(["gpt-5.6-luna"]);
 	});
 });

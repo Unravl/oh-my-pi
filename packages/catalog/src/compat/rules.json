@@ -10592,7 +10592,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:38",
+				"source": "providers/openai-codex.kdl:37",
 				"providers": [
 					"openai-codex"
 				],
@@ -10616,11 +10616,15 @@
 					"serviceTierCost": {
 						"flex": 0.5,
 						"priority": 2.5
-					}
+					},
+					"limitsPatch": {
+						"contextWindow": 272000
+					},
+					"maxContextWindow": 1050000
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:52",
+				"source": "providers/openai-codex.kdl:55",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10636,7 +10640,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:57",
+				"source": "providers/openai-codex.kdl:60",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10652,7 +10656,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:60",
+				"source": "providers/openai-codex.kdl:63",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10668,7 +10672,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:65",
+				"source": "providers/openai-codex.kdl:68",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10687,7 +10691,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:77",
+				"source": "providers/openai-codex.kdl:80",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10713,7 +10717,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:83",
+				"source": "providers/openai-codex.kdl:86",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10739,7 +10743,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:75",
+				"source": "providers/openai-codex.kdl:78",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10756,7 +10760,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:93",
+				"source": "providers/openai-codex.kdl:96",
 				"class": "openai",
 				"providers": [
 					"openai-codex"
@@ -10776,7 +10780,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:99",
+				"source": "providers/openai-codex.kdl:102",
 				"class": "unknown",
 				"providers": [
 					"openai-codex"
@@ -10792,7 +10796,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:102",
+				"source": "providers/openai-codex.kdl:105",
 				"class": "unknown",
 				"providers": [
 					"openai-codex"
@@ -10808,7 +10812,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:108",
+				"source": "providers/openai-codex.kdl:111",
 				"providers": [
 					"openai-codex"
 				],
@@ -10829,7 +10833,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:117",
+				"source": "providers/openai-codex.kdl:120",
 				"providers": [
 					"openai-codex"
 				],
@@ -10854,7 +10858,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:126",
+				"source": "providers/openai-codex.kdl:129",
 				"providers": [
 					"openai-codex"
 				],
@@ -10875,7 +10879,7 @@
 				}
 			},
 			{
-				"source": "providers/openai-codex.kdl:137",
+				"source": "providers/openai-codex.kdl:140",
 				"providers": [
 					"openai-codex"
 				],
@@ -10895,25 +10899,6 @@
 				],
 				"catalog": {
 					"contextWindowFloor": 1000000
-				}
-			},
-			{
-				"source": "providers/openai-codex.kdl:146",
-				"providers": [
-					"openai-codex"
-				],
-				"models": [
-					{
-						"kind": "exact",
-						"value": "gpt-6-astra"
-					},
-					{
-						"kind": "exact",
-						"value": "gpt-6-astra-wm"
-					}
-				],
-				"catalog": {
-					"maxContextWindow": 872000
 				}
 			},
 			{
