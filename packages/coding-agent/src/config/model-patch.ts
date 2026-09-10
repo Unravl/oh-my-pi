@@ -283,9 +283,9 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.contextWindow !== undefined) built.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) built.maxTokens = patch.maxTokens;
 	if (patch.input !== undefined) built.input = patch.input;
-	if (patch.cost) {
-		built.cost = { ...result.cost };
-	}
+	// Patches never change model identity. Preserve already-resolved pricing,
+	// including earlier custom prices and the deliberate absence of a schedule.
+	built.cost = result.cost;
 	return built;
 }
 

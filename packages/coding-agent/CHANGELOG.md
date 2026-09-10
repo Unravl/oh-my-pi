@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added peak `↑` / off-peak `↓` indicators to the DeepSeek cost display, refreshed automatically when the tariff changes.
+
 ### Fixed
 
+- Explicit per-model price overrides retain their configured flat rates instead of inheriting time-based pricing.
 - The startup update notice counts every change in a release: bullets written above a `###` heading now count under `Other`, and `+`/`*` markers and lightly indented bullets count like `-`.
 - Fixed Codex Astra retaining its larger window after disabling Extended Context, including cached models; explicit model overrides still take precedence.
 - Fixed `/copy` link captions showing Markdown delimiters for formatted labels and splitting across two rows for multiline labels ([#11086](https://github.com/can1357/oh-my-pi/pull/11086) by [@mustafaabidali](https://github.com/mustafaabidali)).
