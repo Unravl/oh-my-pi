@@ -194,7 +194,7 @@ describe("AgentSession title generation disposal", () => {
 
 		// Council names its plan file through this path and gives up after a budget; abandoning the
 		// promise would leave the request streaming and billing a title nobody reads.
-		const generation = harness.session.generateTitle("Name the council plan", caller.signal);
+		const generation = harness.session.generateTitle("Name the council plan", undefined, caller.signal);
 		await harness.started;
 		expect(harness.requestSignal()?.aborted).toBe(false);
 
@@ -292,7 +292,7 @@ describe("AgentSession title generation disposal", () => {
 		expect(completeSimple).toHaveBeenCalledTimes(2);
 
 		firstResponse.resolve(createAssistantMessage("<title>old skill</title>"));
-		expect(await generateTitle.mock.results[0]?.value).toBe("old skill");
+		expect(await generateTitle.mock.results[0]?.value).toBeNull();
 		await Promise.resolve();
 		expect(setSessionName).not.toHaveBeenCalled();
 		expect(session.sessionName).toBeUndefined();

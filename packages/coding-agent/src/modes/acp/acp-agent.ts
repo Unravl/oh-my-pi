@@ -133,6 +133,7 @@ type PromptQueueState = {
 type PromptLifecycleError = Error & { readonly code: "ACP_SESSION_CLOSED" };
 
 type PromptTurnState = {
+	abortController: AbortController;
 	cancelRequested: boolean;
 	finishStarted: boolean;
 	finishResponse: PromptResponse | undefined;
@@ -878,6 +879,7 @@ export class AcpAgent implements Agent {
 			const pendingPrompt = Promise.withResolvers<PromptResponse>();
 			const councilHoldCancellation = Promise.withResolvers<void>();
 			const promptTurn: PromptTurnState = {
+				abortController: new AbortController(),
 				cancelRequested: false,
 				settled: false,
 				finishStarted: false,
@@ -1007,6 +1009,7 @@ export class AcpAgent implements Agent {
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
 			cwd: record.session.sessionManager.getCwd(),
+			signal: commandTurn.abortController.signal,
 			output: output => (ownsCommandTurn() ? this.#emitCommandOutput(record, output) : undefined),
 			refreshCommands: () => (ownsCommandTurn() ? this.#emitAvailableCommandsUpdate(record) : undefined),
 			reloadPlugins: () => (ownsCommandTurn() ? this.#reloadPluginState(record) : Promise.resolve()),
@@ -1138,6 +1141,7 @@ export class AcpAgent implements Agent {
 		}
 		promptTurn.cancelRequested = true;
 		promptTurn.councilHoldCancellation.resolve();
+		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
 		// Lookup-only: cancelling a turn must never *construct* a coordinator. A
 		// session that never ran Council has nothing to cancel, and building an

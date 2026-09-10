@@ -28,7 +28,7 @@ import { getKnownRoleIds, getRoleInfo, MODEL_ROLE_IDS } from "../../config/model
 import type { Settings } from "../../config/settings";
 import type { ModelPerfStats } from "../../session/agent-storage";
 import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking";
-import { thinkingLevelGlyph } from "../../tools/render-utils";
+import { thinkingLevelGlyph as sharedThinkingLevelGlyph } from "../../tools/render-utils";
 import { type ThemeColor, theme } from "../theme/theme";
 import {
 	matchesSelectCancel,
@@ -327,6 +327,11 @@ function modelSearchTier(query: string, item: ModelBrowserItem): number {
 	return 2;
 }
 
+/** Compact glyph for a configured thinking level using the active theme. */
+export function thinkingLevelGlyph(level: ConfiguredThinkingLevel): string {
+	return sharedThinkingLevelGlyph(level, theme);
+}
+
 /**
  * A slim role chip: `● default ◉` — solid dot for configured assignments,
  * hollow for auto-selected fallbacks, thinking glyph attached when set.
@@ -342,7 +347,7 @@ function modelSearchTier(query: string, item: ModelBrowserItem): number {
 export function formatRoleChip(role: string, assignment: RoleAssignment, settings: Settings): string {
 	const info = getRoleInfo(role, settings);
 	const label = (info.tag ?? info.name ?? role).toLowerCase();
-	const glyph = thinkingLevelGlyph(assignment.thinkingLevel, theme);
+	const glyph = thinkingLevelGlyph(assignment.thinkingLevel);
 	const suffix = glyph ? ` ${theme.fg("dim", glyph)}` : "";
 	if (assignment.autoSelected) {
 		return theme.fg("dim", `${theme.status.shadowed} ${label}`) + suffix;

@@ -1160,6 +1160,10 @@ const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, keyof typeof MODEL_PRIO>> =
 	tiny: "smol",
 };
 
+const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ModelRole>> = {
+	tiny: "smol",
+};
+
 /** Built-in priority patterns for a role, following {@link ROLE_PRIORITY_ALIAS}. */
 function rolePriorityDefaults(role: ModelRole): string[] {
 	const key = ROLE_PRIORITY_ALIAS[role] ?? (role as keyof typeof MODEL_PRIO);
@@ -1183,8 +1187,10 @@ function resolveDefaultInheritedPatterns(
 			MAX_THINKING_SUFFIX_OPTIONS,
 		);
 		const aliasRole = getModelRoleAlias(aliasCandidate, settings);
-		if (aliasRole === role) {
-			// Self-alias (e.g. modelRoles.default = "@smol") would loop back to the
+		if (aliasRole && visited.has(aliasRole)) {
+			// Cycle (self-alias like modelRoles.default = "@smol", or tiny → smol
+			// → default = "@tiny") would loop back to a visited role: fall back
+			// to the built-in chain instead of leaking the unresolved alias.
 			resolved.push(
 				...(thinkingLevel
 					? roleDefaults.map(defaultPattern => `${defaultPattern}:${thinkingLevel}`)
@@ -1192,7 +1198,7 @@ function resolveDefaultInheritedPatterns(
 			);
 			continue;
 		}
-		if (aliasRole && !visited.has(aliasRole)) {
+		if (aliasRole) {
 			// Cross-role alias (e.g. modelRoles.default = "@slow"): resolve the
 			// concrete model patterns instead of another role alias.
 			const recursed = resolveConfiguredRolePattern(pattern, settings, new Set(visited));
@@ -1223,17 +1229,46 @@ function resolveConfiguredRolePattern(
 	);
 	const role = getModelRoleAlias(aliasCandidate, settings);
 	if (!role) return aliasPrefixLength === undefined ? [normalized] : undefined;
-	if (visited.has(role)) return undefined;
+	const roleDefaults = fallbackToRoleDefaults && isModelRole(role) ? rolePriorityDefaults(role) : [];
+	if (visited.has(role)) {
+		// Cycled back onto a role already on this chain (e.g. reviewer → critic →
+		// reviewer): resolve to the built-in chain, preserving the requested
+		// thinking level, rather than leaking the alias. Empty when defaults are
+		// disabled, which is how the Council selector path rejects a cyclic alias.
+		return thinkingLevel
+			? roleDefaults.map(defaultPattern => `${defaultPattern}:${thinkingLevel}`)
+			: [...roleDefaults];
+	}
 	visited.add(role);
 
 	const configured = getModelRolePatterns(settings, role);
 	const configuredDefault = getModelRolePatterns(settings, DEFAULT_MODEL_ROLE);
-	const roleDefaults = fallbackToRoleDefaults && isModelRole(role) ? rolePriorityDefaults(role) : [];
+	const configuredFallback = isModelRole(role) ? ROLE_CONFIGURED_FALLBACK[role] : undefined;
+	const fallbackPatterns =
+		configured || !configuredFallback
+			? undefined
+			: (
+					resolveConfiguredRolePattern(formatModelRoleAlias(configuredFallback), settings, new Set(visited)) ?? []
+				).flatMap(pattern => {
+					const { base, level } = splitThinkingSuffix(
+						pattern,
+						modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+						MAX_THINKING_SUFFIX_OPTIONS,
+					);
+					const patternRole = getModelRoleAlias(base, settings);
+					if (!patternRole || !visited.has(patternRole)) return [pattern];
+					// Cyclic fallback alias (e.g. smol = "@tiny:high" while resolving
+					// @tiny): expand to the built-in chain, preserving the requested
+					// thinking level instead of dropping the suffix.
+					return level ? roleDefaults.map(defaultPattern => `${defaultPattern}:${level}`) : [];
+				});
 	const sourcePatterns = configured
 		? normalizeModelPatternList(configured)
-		: fallbackToRoleDefaults && isModelRole(role)
-			? resolveDefaultInheritedPatterns(role, configuredDefault, roleDefaults, settings, visited)
-			: roleDefaults;
+		: fallbackPatterns
+			? fallbackPatterns
+			: fallbackToRoleDefaults && isModelRole(role)
+				? resolveDefaultInheritedPatterns(role, configuredDefault, roleDefaults, settings, visited)
+				: roleDefaults;
 	if (sourcePatterns.length === 0) {
 		sourcePatterns.push(...roleDefaults);
 	}
@@ -1241,6 +1276,10 @@ function resolveConfiguredRolePattern(
 		return undefined;
 	}
 
+	// A configured role value may itself be an alias, or a list of them, so each
+	// pattern is expanded once more against a copy of this chain. Resolution that
+	// cycles back onto a visited role collapses to the built-in chain (or to
+	// nothing when defaults are disabled) — an unresolved alias never leaks out.
 	const resolved = sourcePatterns.flatMap(pattern => {
 		const terminalPatterns = resolveConfiguredRolePattern(
 			pattern,

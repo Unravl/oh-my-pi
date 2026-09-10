@@ -283,8 +283,8 @@ describe("umans provider catalog", () => {
 			baseUrl: "https://api.code.umans.ai",
 			reasoning: true,
 			input: ["text", "image"],
-			contextWindow: 262_144,
-			maxTokens: 32_768,
+			contextWindow: 1_048_576,
+			maxTokens: 131_071,
 			compat: { escapeBuiltinToolNames: true },
 		});
 	});

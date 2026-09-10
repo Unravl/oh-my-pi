@@ -10,13 +10,13 @@ import * as path from "node:path";
 import { ThinkingLevel, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { Ellipsis } from "@oh-my-pi/pi-natives";
 import type { Component } from "@oh-my-pi/pi-tui";
-import { getKeybindings, replaceTabs, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
+import { getKeybindings, replaceTabs, sliceByColumn, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
 import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatKeyHints, type KeyId } from "../config/keybindings";
 import { isSettingsInitialized, settings } from "../config/settings";
 import { getDefault } from "../config/settings-schema";
 import type { Theme } from "../modes/theme/theme";
-import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../thinking";
 import { Hasher } from "../tui/utils";
 import { formatDimensionNote, type ResizedImage } from "../utils/image-resize";
 
@@ -81,59 +81,52 @@ export const DEFAULT_TERMINAL_PREVIEW_LINES = 10;
  */
 export const ADVISOR_MARKER = "++";
 
-const FEED_MODEL_BADGE_WIDTH = 30;
+export const FEED_MODEL_BADGE_WIDTH = 30;
+
+export function isFeedModelBadgeEnabled(): boolean {
+	return isSettingsInitialized() && settings.get("task.showResolvedModelBadge");
+}
 
 /** Compact glyph for a configured thinking level; empty for `inherit` (nothing to show). */
 export function thinkingLevelGlyph(level: ConfiguredThinkingLevel, uiTheme: Theme): string {
-	switch (level) {
-		case AUTO_THINKING:
-			return uiTheme.thinking.autoPending.split(" ")[0] ?? uiTheme.thinking.autoPending;
-		case ThinkingLevel.Off:
-			return uiTheme.status.disabled;
-		case ThinkingLevel.Minimal:
-			return uiTheme.thinking.minimal.split(" ")[0] ?? uiTheme.thinking.minimal;
-		case ThinkingLevel.Low:
-			return uiTheme.thinking.low.split(" ")[0] ?? uiTheme.thinking.low;
-		case ThinkingLevel.Medium:
-			return uiTheme.thinking.medium.split(" ")[0] ?? uiTheme.thinking.medium;
-		case ThinkingLevel.High:
-			return uiTheme.thinking.high.split(" ")[0] ?? uiTheme.thinking.high;
-		case ThinkingLevel.XHigh:
-			return uiTheme.thinking.xhigh.split(" ")[0] ?? uiTheme.thinking.xhigh;
-		case ThinkingLevel.Max:
-			return uiTheme.thinking.max.split(" ")[0] ?? uiTheme.thinking.max;
-		case ThinkingLevel.Inherit:
-			return "";
-	}
+	if (level === ThinkingLevel.Inherit) return "";
+	if (level === ThinkingLevel.Off) return uiTheme.status.disabled;
+	const symbol = uiTheme.thinking[level === AUTO_THINKING ? "autoPending" : level];
+	if (typeof symbol !== "string") return "";
+	const space = symbol.indexOf(" ");
+	return space < 0 ? symbol : symbol.slice(0, space);
 }
 
 /**
- * Compact feed-row model prefix used by every running subagent/task surface:
- * thinking glyph, model selector (no textual `:high` suffix), then the advisor
- * eye. Empty when there is no model to show.
+ * Compact feed-row prefix: explicit thinking glyph, sanitized model identity,
+ * then advisor eye. Keep fitting icons if no model fits; preserve literal identity suffixes.
  */
 export function formatFeedModelBadge(
-	resolvedModel: string | undefined,
+	modelIdentity: string | undefined,
+	thinkingLevel: ConfiguredThinkingLevel | undefined,
 	advisor: boolean | undefined,
 	uiTheme: Theme,
 	maxWidth = FEED_MODEL_BADGE_WIDTH,
 ): string {
-	if (!resolvedModel) return "";
-	const clean = replaceTabs(sanitizeText(resolvedModel)).trim();
-	if (!clean) return "";
-	const colon = clean.lastIndexOf(":");
-	const level = colon >= 0 ? parseConfiguredThinkingLevel(clean.slice(colon + 1)) : undefined;
-	const selector = level !== undefined ? clean.slice(0, colon) : clean;
-	const glyph = level !== undefined ? thinkingLevelGlyph(level, uiTheme) : "";
+	if (!modelIdentity) return "";
+	const width = Math.max(0, Math.floor(maxWidth));
+	const clean = sanitizeText(modelIdentity).replace(/\s+/g, " ").trim();
+	if (!clean || !(width > 0)) return "";
+	const glyph = thinkingLevel !== undefined ? thinkingLevelGlyph(thinkingLevel, uiTheme) : "";
 	const advisorIcon = advisor === true ? uiTheme.icon.advisor : "";
-	const prefixWidth = glyph ? visibleWidth(glyph) + 1 : 0;
-	const suffixWidth = advisorIcon ? 1 + visibleWidth(advisorIcon) : 0;
-	const model = truncateMiddleToWidth(selector, Math.max(4, maxWidth - prefixWidth - suffixWidth));
-	const parts: string[] = [];
-	if (glyph) parts.push(glyph);
-	parts.push(model);
-	if (advisorIcon) parts.push(advisorIcon);
-	return uiTheme.fg("dim", parts.join(" "));
+	const prefix = glyph ? `${glyph} ` : "";
+	const suffix = advisorIcon ? ` ${advisorIcon}` : "";
+	const modelWidth = width - visibleWidth(prefix) - visibleWidth(suffix);
+	if (modelWidth < 1) {
+		const advisorWidth = visibleWidth(advisorIcon);
+		if (advisorIcon && advisorWidth <= width) {
+			const thinkingPrefix = glyph && visibleWidth(prefix) + advisorWidth <= width ? prefix : "";
+			return uiTheme.fg("accent", thinkingPrefix) + uiTheme.fg("dim", advisorIcon);
+		}
+		return glyph && visibleWidth(glyph) <= width ? uiTheme.fg("accent", glyph) : "";
+	}
+	const model = truncateMiddleToWidth(clean, modelWidth);
+	return uiTheme.fg("accent", prefix) + uiTheme.fg("dim", `${model}${suffix}`);
 }
 
 /** Truncation lengths for different content types */
@@ -166,6 +159,21 @@ export function expandKeyHint(): string {
 // =============================================================================
 // Text Truncation Utilities
 // =============================================================================
+/**
+ * Keep both ends of a single-line label without splitting wide characters, e.g.
+ * `anthropic/cl…-sonnet-4-5`. Prefer this over {@link truncateToWidth} when the
+ * tail carries identity a trailing ellipsis would eat (model ids, versions,
+ * hashes). Input must be plain text: escape sequences are iterated as ordinary
+ * code points, so sanitize (or {@link previewLine}) before calling.
+ */
+export function truncateMiddleToWidth(text: string, maxWidth: number): string {
+	const width = visibleWidth(text);
+	if (width <= maxWidth) return text;
+	if (maxWidth <= 1) return maxWidth === 1 ? "…" : "";
+	const tailWidth = Math.ceil((maxWidth - 1) / 2);
+	const headWidth = maxWidth - 1 - tailWidth;
+	return `${sliceByColumn(text, 0, headWidth, true)}…${sliceByColumn(text, width - tailWidth, tailWidth, true)}`;
+}
 
 /**
  * Get first N lines of text as preview, with each line truncated.
@@ -184,44 +192,6 @@ export function getPreviewLines(text: string, maxLines: number, maxLineLen: numb
  */
 export function previewLine(text: string, maxWidth: number, ellipsis?: Ellipsis): string {
 	return truncateToWidth(text.replace(/\s+/g, " ").trim(), maxWidth, ellipsis);
-}
-
-/**
- * Truncate to `maxWidth` display cells while keeping both ends, e.g.
- * `anthropic/cl…-sonnet-4-5`. Prefer this over {@link truncateToWidth} when the
- * tail carries identity a trailing ellipsis would eat (model ids, versions,
- * hashes). Input must be plain text: escape sequences are iterated as ordinary
- * code points, so sanitize (or {@link previewLine}) before calling.
- */
-export function truncateMiddleToWidth(text: string, maxWidth: number): string {
-	const limit = Number.isFinite(maxWidth) ? Math.max(0, Math.trunc(maxWidth)) : 0;
-	if (limit === 0) return "";
-	if (visibleWidth(text) <= limit) return text;
-	const marker = "…";
-	const budget = limit - visibleWidth(marker);
-	// Too narrow for head + marker + tail: a plain head clip is the only honest option.
-	if (budget <= 0) return truncateToWidth(text, limit);
-	const headBudget = Math.ceil(budget / 2);
-	const chars = Array.from(text);
-	let head = "";
-	let headWidth = 0;
-	for (const char of chars) {
-		const charWidth = visibleWidth(char);
-		if (headWidth + charWidth > headBudget) break;
-		head += char;
-		headWidth += charWidth;
-	}
-	let tail = "";
-	let tailWidth = 0;
-	const tailBudget = budget - headWidth;
-	for (let index = chars.length - 1; index >= 0; index--) {
-		const char = chars[index] ?? "";
-		const charWidth = visibleWidth(char);
-		if (tailWidth + charWidth > tailBudget) break;
-		tail = `${char}${tail}`;
-		tailWidth += charWidth;
-	}
-	return `${head}${marker}${tail}`;
 }
 
 // =============================================================================
@@ -373,6 +343,21 @@ export function formatMeta(meta: string[], theme: Theme): string {
 function sanitizeErrorText(message: string | undefined): string {
 	const clean = (message ?? "").replace(/^Error:\s*/, "").trim();
 	return clean ? replaceTabs(truncateToWidth(clean, TRUNCATE_LENGTHS.LINE)) : "Unknown error";
+}
+
+/**
+ * Split multi-line tool text into TUI-safe display lines.
+ * Splits CRLF/LF, collapses stray `\r` progress overwrites to the final
+ * segment (mirroring terminal rendering), and expands tabs — so raw
+ * subprocess or fetched output (e.g. Windows ssh emitting CRLF, tab-indented
+ * web content) can't corrupt the framed block layout with cursor-moving
+ * control characters or tab-stop width mismatches.
+ */
+export function sanitizeDisplayLines(text: string): string[] {
+	return text.split(/\r?\n/).map(line => {
+		const idx = line.lastIndexOf("\r");
+		return replaceTabs(idx < 0 ? line : line.slice(idx + 1));
+	});
 }
 
 export function formatErrorMessage(message: string | undefined, theme: Theme): string {

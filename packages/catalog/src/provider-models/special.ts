@@ -1,7 +1,7 @@
 import { logger, once } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../build";
 import { apiRouteFor } from "../compat/behavior";
-import { type CodexModelDiscoveryResult, ensureCodexCuratedModels, fetchCodexModels } from "../discovery/codex";
+import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
@@ -102,7 +102,7 @@ function unionCodexModels(
 			if (!byId.has(model.id)) byId.set(model.id, model);
 		}
 	}
-	return catalogs > 0 ? ensureCodexCuratedModels([...byId.values()]) : null;
+	return catalogs > 0 ? [...byId.values()] : null;
 }
 
 // ---------------------------------------------------------------------------

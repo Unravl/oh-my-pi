@@ -874,7 +874,9 @@ describe("InputController escape behavior", () => {
 		editor.onEscape?.();
 
 		expect(spies.cancelCouncilRun).not.toHaveBeenCalled();
-		expect(ctx.showTreeSelector).toHaveBeenCalledTimes(1);
+		// `doubleEscapeAction` defaults to `rewind`; Council must not swallow it.
+		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 	});
 
 	it("cancels adjudication before loop-mode streaming", () => {

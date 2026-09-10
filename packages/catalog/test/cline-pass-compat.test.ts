@@ -96,6 +96,8 @@ describe("ClinePass catalog", () => {
 	it("bundles the full current roster for offline startup", () => {
 		expect(getBundledModels("cline-pass").map(model => model.id)).toEqual([
 			"cline-free/longcat-2.0",
+			"cline-free/muse-spark-1.3-contributor",
+			"cline-free/solar-pro4",
 			"deepseek-v4-flash",
 			"deepseek-v4-pro",
 			"deepseek/deepseek-v4-flash",
