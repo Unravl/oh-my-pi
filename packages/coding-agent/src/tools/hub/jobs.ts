@@ -18,10 +18,10 @@ import type { StructuredSubagentOutput } from "../../task/types";
 import { Ellipsis, Hasher, type RenderCache, renderStatusLine, renderTreeList, truncateToWidth } from "../../tui";
 import type { ToolSession } from "..";
 import {
-	ADVISOR_MARKER,
 	formatBadge,
 	formatDuration,
 	formatEmptyMessage,
+	formatFeedModelBadge,
 	formatStatusIcon,
 	getPreviewLines,
 	PREVIEW_LIMITS,
@@ -682,14 +682,9 @@ export function jobsRenderResult(
 							typeof job.resolvedModel === "string" &&
 							job.resolvedModel.trim() &&
 							settings.get("task.showResolvedModelBadge")
-								? // The advisor marker is budgeted before truncating so it cannot be the clipped byte.
-									`${truncateToWidth(
-										replaceTabs(job.resolvedModel.trim()),
-										MODEL_BADGE_MAX_WIDTH - (job.advisor === true ? ADVISOR_MARKER.length : 0),
-										Ellipsis.Unicode,
-									)}${job.advisor === true ? ADVISOR_MARKER : ""}`
+								? formatFeedModelBadge(job.resolvedModel, job.advisor === true, uiTheme, MODEL_BADGE_MAX_WIDTH)
 								: "";
-						const modelText = modelBadge ? `${uiTheme.sep.dot}${uiTheme.fg("dim", modelBadge)}` : "";
+						const modelLead = modelBadge ? `${modelBadge} ` : "";
 						// Running rows in a live block shimmer their label; once the block
 						// stops animating (sealed, or a settled snapshot — spinnerFrame
 						// cleared) they render static so scrollback never keeps a mid-sweep
@@ -702,7 +697,7 @@ export function jobsRenderResult(
 								: uiTheme.fg("accent", headRaw)
 							: uiTheme.fg("toolOutput", headRaw);
 						lines.push(
-							`${icon}${idPart} ${typeBadge} ${headLabel}${modelText}${modelText ? uiTheme.sep.dot : " "}${durationText}`,
+							`${icon}${idPart} ${typeBadge} ${modelLead}${headLabel}${modelLead ? uiTheme.sep.dot : " "}${durationText}`,
 						);
 						for (let i = 1; i < visibleLabelLines.length; i++) {
 							lines.push(`  ${uiTheme.fg("toolOutput", visibleLabelLines[i]!)}`);

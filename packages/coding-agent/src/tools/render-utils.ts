@@ -7,15 +7,16 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { Ellipsis } from "@oh-my-pi/pi-natives";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { getKeybindings, replaceTabs, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
-import { pluralize } from "@oh-my-pi/pi-utils";
+import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatKeyHints, type KeyId } from "../config/keybindings";
 import { isSettingsInitialized, settings } from "../config/settings";
 import { getDefault } from "../config/settings-schema";
 import type { Theme } from "../modes/theme/theme";
+import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../thinking";
 import { Hasher } from "../tui/utils";
 import { formatDimensionNote, type ResizedImage } from "../utils/image-resize";
 
@@ -74,11 +75,66 @@ export const DEFAULT_TERMINAL_PREVIEW_LINES = 10;
 
 /**
  * Marker appended to the model cell of an agent whose turns a live advisor
- * watches. Shared by every surface that prints a model next to an agent — the
- * status line's own model segment, the Council pane/stats roster, and the task
- * widget's subagent rows — so one glyph means "advised" everywhere.
+ * watches. Shared by the status line's model segment and the Council
+ * pane/stats roster. Feed rows (task/eval/HUD/hub jobs) use the advisor eye
+ * via {@link formatFeedModelBadge} instead.
  */
 export const ADVISOR_MARKER = "++";
+
+const FEED_MODEL_BADGE_WIDTH = 30;
+
+/** Compact glyph for a configured thinking level; empty for `inherit` (nothing to show). */
+export function thinkingLevelGlyph(level: ConfiguredThinkingLevel, uiTheme: Theme): string {
+	switch (level) {
+		case AUTO_THINKING:
+			return uiTheme.thinking.autoPending.split(" ")[0] ?? uiTheme.thinking.autoPending;
+		case ThinkingLevel.Off:
+			return uiTheme.status.disabled;
+		case ThinkingLevel.Minimal:
+			return uiTheme.thinking.minimal.split(" ")[0] ?? uiTheme.thinking.minimal;
+		case ThinkingLevel.Low:
+			return uiTheme.thinking.low.split(" ")[0] ?? uiTheme.thinking.low;
+		case ThinkingLevel.Medium:
+			return uiTheme.thinking.medium.split(" ")[0] ?? uiTheme.thinking.medium;
+		case ThinkingLevel.High:
+			return uiTheme.thinking.high.split(" ")[0] ?? uiTheme.thinking.high;
+		case ThinkingLevel.XHigh:
+			return uiTheme.thinking.xhigh.split(" ")[0] ?? uiTheme.thinking.xhigh;
+		case ThinkingLevel.Max:
+			return uiTheme.thinking.max.split(" ")[0] ?? uiTheme.thinking.max;
+		case ThinkingLevel.Inherit:
+			return "";
+	}
+}
+
+/**
+ * Compact feed-row model prefix used by every running subagent/task surface:
+ * thinking glyph, model selector (no textual `:high` suffix), then the advisor
+ * eye. Empty when there is no model to show.
+ */
+export function formatFeedModelBadge(
+	resolvedModel: string | undefined,
+	advisor: boolean | undefined,
+	uiTheme: Theme,
+	maxWidth = FEED_MODEL_BADGE_WIDTH,
+): string {
+	if (!resolvedModel) return "";
+	const clean = replaceTabs(sanitizeText(resolvedModel)).trim();
+	if (!clean) return "";
+	const colon = clean.lastIndexOf(":");
+	const level = colon >= 0 ? parseConfiguredThinkingLevel(clean.slice(colon + 1)) : undefined;
+	const selector = level !== undefined ? clean.slice(0, colon) : clean;
+	const glyph = level !== undefined ? thinkingLevelGlyph(level, uiTheme) : "";
+	const advisorIcon = advisor === true ? uiTheme.icon.advisor : "";
+	const prefixWidth = glyph ? visibleWidth(glyph) + 1 : 0;
+	const suffixWidth = advisorIcon ? 1 + visibleWidth(advisorIcon) : 0;
+	const model = truncateMiddleToWidth(selector, Math.max(4, maxWidth - prefixWidth - suffixWidth));
+	const parts: string[] = [];
+	if (glyph) parts.push(glyph);
+	parts.push(model);
+	if (advisorIcon) parts.push(advisorIcon);
+	return uiTheme.fg("dim", parts.join(" "));
+}
 
 /** Truncation lengths for different content types */
 export const TRUNCATE_LENGTHS = {

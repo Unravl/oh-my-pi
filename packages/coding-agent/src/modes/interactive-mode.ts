@@ -129,12 +129,11 @@ import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
 import { normalizeLocalScheme, resolveToCwd } from "../tools/path-utils";
 import {
-	ADVISOR_MARKER,
+	formatFeedModelBadge,
 	formatMoreItems,
 	replaceTabs,
 	shortenPath,
 	TRUNCATE_LENGTHS,
-	truncateMiddleToWidth,
 	truncateToWidth,
 } from "../tools/render-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
@@ -533,18 +532,14 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 				const displayId = formatTaskId(session.id);
 				const role = session.agent ?? session.progress?.agent;
 				const badge = agentTypeBadge(role, theme);
-				let line = `${dot} ${theme.fg("accent", theme.bold(displayId))}${badge}`;
 				const resolvedModel = session.progress?.resolvedModel;
 				const showBadge = !isSettingsInitialized() || settings.get("task.showResolvedModelBadge") !== false;
-				let modelBadge = "";
-				if (resolvedModel && showBadge) {
-					const marker = session.progress?.advisor === true ? ADVISOR_MARKER : "";
-					const model = truncateMiddleToWidth(
-						replaceTabs(sanitizeText(resolvedModel)),
-						MODEL_BADGE_WIDTH - marker.length,
-					);
-					modelBadge = `${theme.sep.dot}${theme.fg("dim", `${model}${marker}`)}`;
-				}
+				const modelBadge =
+					resolvedModel && showBadge
+						? formatFeedModelBadge(resolvedModel, session.progress?.advisor === true, theme, MODEL_BADGE_WIDTH)
+						: "";
+				const modelLead = modelBadge ? `${modelBadge} ` : "";
+				let line = `${dot} ${modelLead}${theme.fg("accent", theme.bold(displayId))}${badge}`;
 				const description = session.description?.trim() || session.progress?.description?.trim();
 				const distinctDescription =
 					description && !labelEchoesHandle(session.id, description) ? description : undefined;
@@ -576,7 +571,6 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 						line += ` ${theme.fg("muted", truncateToWidth(formatted, budget))}`;
 					}
 				}
-				line += modelBadge;
 				return line;
 			},
 		},

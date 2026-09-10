@@ -14,18 +14,17 @@ import { formatContextUsage } from "../modes/components/status-line/context-thre
 import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
 import { stripGeneratedOutputNotice, stripRawOutputArtifactNotice } from "../tools/output-meta";
 import {
-	ADVISOR_MARKER,
 	capPreviewLines,
 	formatBadge,
 	formatDuration,
 	formatExpandHint,
+	formatFeedModelBadge,
 	formatMoreItems,
 	formatStatusIcon,
 	previewLine,
 	previewWindowRows,
 	replaceTabs,
 	type ToolUIStatus,
-	truncateMiddleToWidth,
 	truncateToWidth,
 } from "../tools/render-utils";
 import {
@@ -87,11 +86,10 @@ function getStatusIcon(status: AgentProgress["status"], theme: Theme, spinnerFra
 	}
 }
 
-/** Display cells budgeted for the resolved-model badge, advisor marker included. */
-const MODEL_BADGE_WIDTH = 30;
-
 /**
- * Append tool-count, context, model, and cost stats to a status line string.
+ * Append tool-count, context, and cost stats to a status line string.
+ * Model + thinking + advisor live in {@link formatFeedModelBadge}, placed
+ * before the subagent name by the caller.
  */
 function appendAgentStats(
 	line: string,
@@ -102,10 +100,6 @@ function appendAgentStats(
 		contextTokens?: number;
 		contextWindow?: number;
 		cost: number;
-		resolvedModel?: string;
-		/** A live advisor watched this child's turns — suffixes the model badge with `++`. */
-		advisor?: boolean;
-		showResolvedModelBadge?: boolean;
 	},
 	theme: Theme,
 ): string {
@@ -115,25 +109,12 @@ function appendAgentStats(
 	if (opts.requests) {
 		line += `${theme.sep.dot}${theme.fg("dim", `${formatNumber(opts.requests)} req`)}`;
 	}
-	// Current per-turn context — match the status line's `<pct>%/<window>` gauge (e.g. `5.1%/1M`).
 	if (opts.contextTokens && opts.contextTokens > 0) {
 		const ctx =
 			opts.contextWindow && opts.contextWindow > 0
 				? formatContextUsage((opts.contextTokens / opts.contextWindow) * 100, opts.contextWindow)
 				: `${formatNumber(opts.contextTokens)}`;
 		line += `${theme.sep.dot}${theme.fg("dim", ctx)}`;
-	}
-	// The model badge trails the context gauge: how full the window is and what
-	// is filling it are the same question, so they read as one pair. Middle
-	// truncation keeps the tail that disambiguates a model id (`…-sonnet-4-5`),
-	// and the advisor marker is budgeted first so it can never be the clipped byte.
-	if (opts.resolvedModel && opts.showResolvedModelBadge) {
-		const marker = opts.advisor === true ? ADVISOR_MARKER : "";
-		const model = truncateMiddleToWidth(
-			replaceTabs(sanitizeText(opts.resolvedModel)),
-			MODEL_BADGE_WIDTH - marker.length,
-		);
-		line += `${theme.sep.dot}${theme.fg("dim", `${model}${marker}`)}`;
 	}
 	if (opts.cost > 0) {
 		line += `${theme.sep.dot}${theme.fg("statusLineCost", `$${opts.cost.toFixed(2)}`)}`;
@@ -923,12 +904,16 @@ function renderAgentProgress(
 				? "error"
 				: "accent";
 
-	// Main status line: id: description [status] · stats · ⟨agent⟩
+	// Main status line: thinking+model+eye, then id: description [status] · stats · ⟨agent⟩
 	const trimmedDescription = progress.description?.trim();
 	const description = trimmedDescription ? previewLine(sanitizeText(trimmedDescription), 64) : undefined;
 	const displayId = formatTaskId(progress.id);
 	const titlePart = description ? `${theme.bold(displayId)}: ${description}` : displayId;
 	const indent = prefix ? `${prefix} ` : "";
+	const modelPrefix = settings.get("task.showResolvedModelBadge")
+		? formatFeedModelBadge(progress.resolvedModel, progress.advisor, theme)
+		: "";
+	const modelLead = modelPrefix ? `${modelPrefix} ` : "";
 	let statusLine: string;
 	if (progress.status === "running" || progress.status === "pending") {
 		// Live (or queued) agents use the same dot finished rows keep: detached
@@ -938,16 +923,16 @@ function renderAgentProgress(
 		const dot = theme.styledSymbol("status.done", frozen ? "dim" : "accent");
 		const nameColor = frozen ? "dim" : "accent";
 		const name = theme.fg(nameColor, description ? theme.bold(displayId) : displayId);
-		statusLine = `${indent}${dot} ${name}`;
+		statusLine = `${indent}${dot} ${modelLead}${name}`;
 		if (description) {
 			statusLine += `${theme.fg(nameColor, ":")} ${theme.fg(nameColor, description)}`;
 		}
 	} else if (progress.status === "completed") {
 		// Finished rows keep the dot but settle from accent to the plain
 		// foreground: completion reads as a color change, not a new glyph.
-		statusLine = `${indent}${theme.styledSymbol("status.done", "text")} ${theme.fg("text", titlePart)}`;
+		statusLine = `${indent}${theme.styledSymbol("status.done", "text")} ${modelLead}${theme.fg("text", titlePart)}`;
 	} else {
-		statusLine = `${indent}${theme.fg(iconColor, icon)} ${theme.fg("accent", titlePart)}`;
+		statusLine = `${indent}${theme.fg(iconColor, icon)} ${modelLead}${theme.fg("accent", titlePart)}`;
 	}
 	statusLine += agentTypeBadge(progress.agent, theme);
 
@@ -964,15 +949,14 @@ function renderAgentProgress(
 		statusLine += ` ${formatBadge(statusLabel, iconColor, theme)}`;
 	}
 
-	const showBadge = settings.get("task.showResolvedModelBadge");
 	if (progress.status === "running") {
 		if (!description) {
 			const taskPreview = previewLine(sanitizeText(progress.assignment ?? progress.task), 40);
 			statusLine += ` ${theme.fg("muted", taskPreview)}`;
 		}
-		statusLine = appendAgentStats(statusLine, { ...progress, showResolvedModelBadge: showBadge }, theme);
+		statusLine = appendAgentStats(statusLine, progress, theme);
 	} else if (progress.status === "completed") {
-		statusLine = appendAgentStats(statusLine, { ...progress, showResolvedModelBadge: showBadge }, theme);
+		statusLine = appendAgentStats(statusLine, progress, theme);
 	}
 
 	lines.push(statusLine);
@@ -1260,16 +1244,19 @@ function renderAgentResult(
 					? "merge failed"
 					: "failed";
 
-	// Main status line: id: description [status] · stats · ⟨agent⟩
+	// Main status line: thinking+model+eye, then id: description [status] · stats · ⟨agent⟩
 	const trimmedDescription = result.description ? sanitizeText(result.description).trim() : undefined;
 	const description = trimmedDescription ? previewLine(trimmedDescription, 64) : undefined;
 	const displayId = formatTaskId(result.id);
 	const titlePart = description ? `${theme.bold(displayId)}: ${description}` : displayId;
-	let statusLine = `${prefix ? `${prefix} ` : ""}${theme.fg(iconColor, icon)} ${theme.fg(
+	const modelPrefix = settings.get("task.showResolvedModelBadge")
+		? formatFeedModelBadge(result.resolvedModel, result.advisor, theme)
+		: "";
+	const modelLead = modelPrefix ? `${modelPrefix} ` : "";
+	let statusLine = `${prefix ? `${prefix} ` : ""}${theme.fg(iconColor, icon)} ${modelLead}${theme.fg(
 		success && !needsWarning ? "text" : "accent",
 		titlePart,
 	)}${agentTypeBadge(result.agent, theme)} ${formatBadge(statusText, iconColor, theme)}`;
-	const showBadge = settings.get("task.showResolvedModelBadge");
 	statusLine = appendAgentStats(
 		statusLine,
 		{
@@ -1278,9 +1265,6 @@ function renderAgentResult(
 			contextTokens: result.contextTokens,
 			contextWindow: result.contextWindow,
 			cost: result.usage?.cost.total ?? 0,
-			resolvedModel: result.resolvedModel,
-			advisor: result.advisor,
-			showResolvedModelBadge: showBadge,
 		},
 		theme,
 	);

@@ -1879,6 +1879,26 @@ export function deepseekModelManagerOptions(
 	return createSimpleOpenAICompletionsOptions("deepseek", "https://api.deepseek.com", config);
 }
 
+/**
+ * Limited-availability first-party DeepSeek Flash SKU not yet in stencil.so.
+ * Same list price and limits as `deepseek-v4-flash`; thinking/compat are
+ * re-baked from identity (family flash) during catalog generation.
+ */
+export const DEEPSEEK_CURATED_FALLBACK_MODELS: readonly ModelSpec<"openai-completions">[] = [
+	{
+		id: "deepseek-v4.1-flash-expires-on-0910",
+		name: "DeepSeek V4.1 Flash",
+		api: "openai-completions",
+		provider: "deepseek",
+		baseUrl: "https://api.deepseek.com",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0.14, output: 0.28, cacheRead: 0.0028, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 384_000,
+	},
+];
+
 // ---------------------------------------------------------------------------
 // 6.6 SiliconFlow
 // ---------------------------------------------------------------------------

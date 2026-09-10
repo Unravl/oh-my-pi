@@ -8,18 +8,22 @@
 
 ### Fixed
 
-- Explicit per-model price overrides retain their configured flat rates instead of inheriting time-based pricing.
 - The startup update notice counts every change in a release: bullets written above a `###` heading now count under `Other`, and `+`/`*` markers and lightly indented bullets count like `-`.
 - Fixed Codex Astra retaining its larger window after disabling Extended Context, including cached models; explicit model overrides still take precedence.
 - Fixed `/copy` link captions showing Markdown delimiters for formatted labels and splitting across two rows for multiline labels ([#11086](https://github.com/can1357/oh-my-pi/pull/11086) by [@mustafaabidali](https://github.com/mustafaabidali)).
 - Fixed Ask custom answers requiring another submission after paste or remaining on the same multi-select question; pending clipboard text is preserved before submission, and single-question multi-select answers still go through review ([#11099](https://github.com/can1357/oh-my-pi/pull/11099) by [@camjac251](https://github.com/camjac251)).
 - The startup update notice no longer counts standalone `* * *` and `- - -` separator lines as changes.
+- Explicit per-model price overrides retain their configured flat rates instead of inheriting time-based pricing.
 
 ## [18.1.13] - 2026-09-07
 
 ### Fixed
 
 - Fixed GPT-6 Astra requiring `/extended-context` for its full context window: it now keeps the documented 1.05M-token window with the setting on or off, and explicit per-model `contextWindow` overrides still win.
+### Changed
+
+- Subagent, task, eval, and hub-job feed rows now show the thinking-level glyph, model name, and advisor eye before the agent name instead of a trailing `:high++` badge.
+
 
 ## [18.1.12] - 2026-09-06
 

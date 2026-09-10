@@ -11,7 +11,7 @@
  */
 import type { Component } from "@oh-my-pi/pi-tui";
 import { Markdown, Text } from "@oh-my-pi/pi-tui";
-import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import { settings } from "../config/settings";
 import type { EvalCellResult, EvalLanguage, EvalStatusEvent, EvalToolDetails } from "../eval/types";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -31,16 +31,15 @@ import {
 } from "./json-tree";
 import { formatStyledTruncationWarning, stripOutputNotice } from "./output-meta";
 import {
-	ADVISOR_MARKER,
 	formatBadge,
 	formatDuration,
+	formatFeedModelBadge,
 	formatStatusIcon,
 	formatTitle,
 	previewWindowRows,
 	replaceTabs,
 	resolveLiveElapsedSeconds,
 	shortenPath,
-	truncateMiddleToWidth,
 	truncateToWidth,
 	wrapBrackets,
 } from "./render-utils";
@@ -161,10 +160,7 @@ function agentEventStatus(value: unknown): AgentEventStatus {
 	}
 }
 
-/** Display cells budgeted for the resolved-model badge, advisor marker included. */
-const MODEL_BADGE_WIDTH = 30;
-
-/** Append the toolCount · context · model · cost stat run, mirroring the task tool. */
+/** Append the toolCount · context · cost stat run, mirroring the task tool. */
 function formatAgentStats(event: EvalStatusEvent, theme: Theme): string {
 	let line = "";
 	const toolCount = eventNumber(event.toolCount);
@@ -179,12 +175,6 @@ function formatAgentStats(event: EvalStatusEvent, theme: Theme): string {
 				? formatContextUsage((contextTokens / contextWindow) * 100, contextWindow)
 				: formatNumber(contextTokens);
 		line += `${theme.sep.dot}${theme.fg("dim", ctx)}`;
-	}
-	const model = eventString(event.model);
-	if (model && settings.get("task.showResolvedModelBadge")) {
-		const marker = event.advisor === true ? ADVISOR_MARKER : "";
-		const badge = truncateMiddleToWidth(replaceTabs(sanitizeText(model)), MODEL_BADGE_WIDTH - marker.length);
-		line += `${theme.sep.dot}${theme.fg("dim", `${badge}${marker}`)}`;
 	}
 	const cost = eventNumber(event.cost);
 	if (cost > 0) {
@@ -225,7 +215,13 @@ function renderAgentProgressEvents(events: EvalStatusEvent[], theme: Theme, spin
 				: theme.fg(iconColor, formatStatusIcon(iconStatus, theme, status === "running" ? spinnerFrame : undefined));
 
 		const id = eventString(event.id) ?? "agent";
-		let line = `${prefix} ${icon} ${theme.fg("accent", theme.bold(id))}`;
+		const model = eventString(event.model);
+		const modelPrefix =
+			model && settings.get("task.showResolvedModelBadge")
+				? formatFeedModelBadge(model, event.advisor === true, theme)
+				: "";
+		const modelLead = modelPrefix ? `${modelPrefix} ` : "";
+		let line = `${prefix} ${icon} ${modelLead}${theme.fg("accent", theme.bold(id))}`;
 
 		if (status === "failed" || status === "aborted") {
 			line += ` ${formatBadge(status, iconColor, theme)}`;

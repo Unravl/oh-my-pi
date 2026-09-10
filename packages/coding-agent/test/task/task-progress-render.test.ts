@@ -443,7 +443,7 @@ describe("task progress rendering", () => {
 		expect(collapsed).toContain("1 failed");
 	});
 
-	it("trails the resolved model badge behind the context gauge and marks an advised child", async () => {
+	it("places thinking glyph, model, and advisor eye before the subagent name", async () => {
 		const theme = (await getThemeByName("dark"))!;
 		const options: RenderResultOptions = { expanded: false, isPartial: true, spinnerFrame: 0 };
 		const render = (progress: AgentProgress): string =>
@@ -460,24 +460,30 @@ describe("task progress rendering", () => {
 				resolvedModel: "anthropic/claude-opus:high",
 				...overrides,
 			});
+		const highGlyph = theme.thinking.high.split(" ")[0] ?? theme.thinking.high;
+		const eye = theme.icon.advisor;
 
-		// How full the window is and what is filling it read as one adjacent pair.
-		expect(render(gauged({ id: "Advised", advisor: true }))).toContain(
-			`30.1%/500K${theme.sep.dot}anthropic/claude-opus:high++`,
-		);
-		// No live advisor, no marker — the badge must not imply one.
+		const advised = render(gauged({ id: "Advised", advisor: true }));
+		expect(advised).toContain("30.1%/500K");
+		expect(advised.indexOf(highGlyph)).toBeLessThan(advised.indexOf("anthropic/claude-opus"));
+		expect(advised.indexOf("anthropic/claude-opus")).toBeLessThan(advised.indexOf(eye));
+		expect(advised.indexOf(eye)).toBeLessThan(advised.indexOf("Advised"));
+		expect(advised).not.toContain(":high");
+		expect(advised).not.toContain("++");
+
 		const unadvised = render(gauged({ id: "Unadvised" }));
-		expect(unadvised).toContain(`30.1%/500K${theme.sep.dot}anthropic/claude-opus:high`);
+		expect(unadvised).toContain("anthropic/claude-opus");
+		expect(unadvised).toContain("30.1%/500K");
+		expect(unadvised.indexOf("anthropic/claude-opus")).toBeLessThan(unadvised.indexOf("Unadvised"));
+		expect(unadvised).not.toContain(eye);
 		expect(unadvised).not.toContain("++");
 
-		// A real override, not a `get` spy: the renderer reads the module-level settings proxy,
-		// which caches its bound `get` on first use and would ignore a later spy.
 		Settings.instance.override("task.showResolvedModelBadge", false);
-		// Opting out drops the whole badge, marker included, and leaves the gauge alone.
 		const hidden = render(gauged({ id: "Hidden", advisor: true }));
 		expect(hidden).toContain("30.1%/500K");
 		expect(hidden).not.toContain("anthropic/claude-opus");
 		expect(hidden).not.toContain("++");
+		expect(hidden).not.toContain(eye);
 	});
 });
 

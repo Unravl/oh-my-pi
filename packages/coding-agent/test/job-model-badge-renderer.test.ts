@@ -44,9 +44,11 @@ describe("hub jobs task model badges", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("renders a task job's resolved model selector with its explicit reasoning suffix exactly once when enabled", () => {
+	it("renders a task job's model with thinking glyph instead of a textual reasoning suffix", () => {
 		settings.override("task.showResolvedModelBadge", true);
 		const selector = "anthropic/claude-sonnet-4-20250514:high";
+		const modelId = "anthropic/claude-sonnet-4-20250514";
+		const highGlyph = uiTheme.thinking.high.split(" ")[0] ?? uiTheme.thinking.high;
 		const text = renderJobText({
 			jobs: [
 				{
@@ -61,13 +63,18 @@ describe("hub jobs task model badges", () => {
 			],
 		});
 
-		expect(text).toContain(selector);
-		expect(text.split(selector).length - 1).toBe(1);
+		expect(text).toContain(modelId);
+		expect(text).toContain(highGlyph);
+		expect(text).not.toContain(":high");
+		expect(text.indexOf(highGlyph)).toBeLessThan(text.indexOf(modelId));
+		expect(text.indexOf(modelId)).toBeLessThan(text.indexOf("Architect"));
+		expect(text.split(modelId).length - 1).toBe(1);
 	});
 
 	it("renders the latest runtime selector from a running task job snapshot", async () => {
 		settings.override("task.showResolvedModelBadge", true);
 		const selector = "openai-codex/gpt-5.6-luna:max";
+		const modelId = "openai-codex/gpt-5.6-luna";
 		const reported = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<string>();
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
@@ -88,16 +95,19 @@ describe("hub jobs task model badges", () => {
 		const session = { asyncJobManager: manager } as unknown as ToolSession;
 		const text = renderJobText({ jobs: snapshotJobs(session, manager.getAllJobs()) });
 
-		expect(text).toContain(selector);
-		expect(text.split(selector).length - 1).toBe(1);
+		expect(text).toContain(modelId);
+		expect(text).not.toContain(":max");
+		expect(text.split(modelId).length - 1).toBe(1);
 
 		finish.resolve("done");
 		await manager.getJob(id)?.promise;
 	});
 
-	it("marks an advised task job's model badge and leaves an unadvised one bare", async () => {
+	it("marks an advised task job with the eye icon and leaves an unadvised one bare", async () => {
 		settings.override("task.showResolvedModelBadge", true);
 		const selector = "anthropic/claude-opus:high";
+		const modelId = "anthropic/claude-opus";
+		const eye = uiTheme.icon.advisor;
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		const finish = Promise.withResolvers<string>();
 		const started: Array<Promise<void>> = [];
@@ -123,10 +133,15 @@ describe("hub jobs task model badges", () => {
 		const session = { asyncJobManager: manager } as unknown as ToolSession;
 		const rows = renderJobText({ jobs: snapshotJobs(session, manager.getAllJobs()) }).split("\n");
 
-		// The marker rides the model cell, so only the advised row carries it.
-		expect(rows.find(row => row.includes("Advised"))).toContain(`${selector}++`);
+		const advised = rows.find(row => row.includes("Advised"));
 		const bare = rows.find(row => row.includes("Bare"));
-		expect(bare).toContain(selector);
+		expect(advised).toBeDefined();
+		expect(bare).toBeDefined();
+		expect(advised).toContain(eye);
+		expect(advised!.indexOf(modelId)).toBeLessThan(advised!.indexOf(eye));
+		expect(advised!.indexOf(eye)).toBeLessThan(advised!.indexOf("Advised"));
+		expect(bare).toContain(modelId);
+		expect(bare).not.toContain(eye);
 		expect(bare).not.toContain("++");
 
 		finish.resolve("done");

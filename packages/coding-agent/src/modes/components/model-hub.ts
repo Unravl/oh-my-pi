@@ -44,7 +44,7 @@ import {
 	resolveCouncilMemberSelector,
 } from "../../council/config";
 import { AUTO_THINKING, type ConfiguredThinkingLevel, getConfiguredThinkingLevelMetadata } from "../../thinking";
-import { shortenPath } from "../../tools/render-utils";
+import { shortenPath, thinkingLevelGlyph } from "../../tools/render-utils";
 import { theme } from "../theme/theme";
 import { matchesSelectCancel, matchesSelectDown, matchesSelectUp } from "../utils/keybinding-matchers";
 import {
@@ -54,7 +54,6 @@ import {
 	type RoleAssignments,
 	resolveRoleAssignments,
 	sortModelItems,
-	thinkingLevelGlyph,
 } from "./model-browser";
 import { bottomBorder, dividerSplit, row, splitBodyWidth, splitRow, topBorderSplit } from "./overlay-box";
 import { renderSegmentTrack } from "./segment-track";
@@ -1416,7 +1415,7 @@ export class ModelHubComponent implements Component {
 				: (this.#roles[role]?.thinkingLevel ?? ThinkingLevel.Inherit);
 		const chips: StripChip[] = options.map(level => {
 			const label = getConfiguredThinkingLevelMetadata(level).label;
-			const glyph = thinkingLevelGlyph(level);
+			const glyph = thinkingLevelGlyph(level, theme);
 			return {
 				label,
 				styled: glyph ? `${theme.fg("accent", glyph)} ${label}` : label,
@@ -2744,7 +2743,7 @@ export class ModelHubComponent implements Component {
 			const provider = sanitizeInline(assignment.model.provider);
 			const modelId = sanitizeInline(assignment.model.id);
 			value = `${theme.fg("dim", `${provider}/`)}${selected ? theme.fg("accent", modelId) : modelId}`;
-			const glyph = thinkingLevelGlyph(assignment.thinkingLevel);
+			const glyph = thinkingLevelGlyph(assignment.thinkingLevel, theme);
 			const effortLabel = sanitizeInline(getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label);
 			if (assignment.thinkingLevel !== ThinkingLevel.Inherit) {
 				effort = theme.fg("dim", glyph ? `${glyph} ${effortLabel}` : effortLabel);

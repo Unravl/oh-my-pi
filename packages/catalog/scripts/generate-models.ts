@@ -38,6 +38,7 @@ import {
 	AIAND_STATIC_MODELS,
 	ALIBABA_TOKEN_PLAN_STATIC_MODELS,
 	ANTHROPIC_CURATED_FALLBACK_MODELS,
+	DEEPSEEK_CURATED_FALLBACK_MODELS,
 	applyXaiCatalogPricing,
 	BEDROCK_MANTLE_STATIC_MODELS,
 	buildFireworksFastSeed,
@@ -597,6 +598,10 @@ async function generateModels() {
 	// Mythos 5). Deduped behind upstream entries; metadata is pinned in
 	// applyAnthropicCatalogPolicy.
 	allModels.push(...ANTHROPIC_CURATED_FALLBACK_MODELS);
+	// Seed DeepSeek V4.1 Flash (expires 0910). Live on the first-party API as a
+	// dated SKU but not yet in stencil.so. Deduped behind upstream entries;
+	// pricing/limits match V4 Flash, thinking/compat re-bake from family flash.
+	allModels.push(...DEEPSEEK_CURATED_FALLBACK_MODELS);
 	// Seed GLM-5.3 on the z.AI provider. GLM-5.3 is live on the Anthropic and
 	// coding endpoints but not yet advertised in `/v1/models` (which still tops
 	// out at glm-5.2), so endpoint discovery misses it. The zai provider is not

@@ -15,7 +15,7 @@ import {
 	type ObservableSession,
 	SessionObserverRegistry,
 } from "@oh-my-pi/pi-coding-agent/modes/session-observer-registry";
-import { initTheme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
+import { initTheme, theme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -318,9 +318,11 @@ describe("subagent HUD lines", () => {
 		expect(out).toContain("2 more running");
 	});
 
-	it("renders resolved model badge and suffixes with ++ when advised", async () => {
+	it("renders thinking glyph, model, and advisor eye before the subagent name", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
+		const highGlyph = theme.thinking.high.split(" ")[0] ?? theme.thinking.high;
+		const eye = theme.icon.advisor;
 
 		const out = render([
 			makeSession({
@@ -347,11 +349,13 @@ describe("subagent HUD lines", () => {
 			}),
 		]);
 
-		expect(out).toContain("ScoutAgent");
-		expect(out).toMatch(/ScoutAgent.*scout.*: Investigate performance · anthropic\/claude-opus:high\+\+/);
+		expect(out).toContain(`${highGlyph} anthropic/claude-opus ${eye} ScoutAgent`);
+		expect(out).toMatch(/ScoutAgent.*scout.*: Investigate performance/);
+		expect(out).not.toContain(":high");
+		expect(out).not.toContain("++");
 		expect(out).toContain("SonicAgent");
-		expect(out).toMatch(/SonicAgent.*sonic.*: Run fast edits · google\/gemini-2\.5-flash/);
-		expect(out).not.toContain("google/gemini-2.5-flash++");
+		expect(out).toMatch(/google\/gemini-2\.5-flash SonicAgent.*sonic.*: Run fast edits/);
+		expect(out.split(eye).length - 1).toBe(1);
 	});
 
 	it("hides the resolved model badge when task.showResolvedModelBadge is disabled", async () => {
@@ -377,10 +381,11 @@ describe("subagent HUD lines", () => {
 		expect(out).toMatch(/ScoutAgent.*scout.*: Investigate performance/);
 		expect(out).not.toContain("anthropic/claude-opus");
 		expect(out).not.toContain("++");
+		expect(out).not.toContain(theme.icon.advisor);
 		Settings.instance.clearOverride("task.showResolvedModelBadge");
 	});
 
-	it("middle-truncates long resolved model names without clipping the ++ marker", async () => {
+	it("middle-truncates long resolved model names without clipping the advisor eye", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
 
@@ -398,8 +403,10 @@ describe("subagent HUD lines", () => {
 		]);
 
 		expect(out).toContain("Worker: Heavy computation");
-		expect(out).toContain("++");
+		expect(out).toContain(theme.icon.advisor);
 		expect(out).toContain("…");
+		expect(out).not.toContain("++");
+		expect(out.indexOf(theme.icon.advisor)).toBeLessThan(out.indexOf("Worker"));
 	});
 });
 

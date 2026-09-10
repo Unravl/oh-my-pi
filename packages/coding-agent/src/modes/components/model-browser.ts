@@ -27,7 +27,8 @@ import { getModelMatchPreferences, resolveModelRoleValue } from "../../config/mo
 import { getKnownRoleIds, getRoleInfo, MODEL_ROLE_IDS } from "../../config/model-roles";
 import type { Settings } from "../../config/settings";
 import type { ModelPerfStats } from "../../session/agent-storage";
-import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking";
+import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking";
+import { thinkingLevelGlyph } from "../../tools/render-utils";
 import { type ThemeColor, theme } from "../theme/theme";
 import {
 	matchesSelectCancel,
@@ -326,31 +327,6 @@ function modelSearchTier(query: string, item: ModelBrowserItem): number {
 	return 2;
 }
 
-/** Compact glyph for a configured thinking level; empty for `inherit` (nothing to show). */
-export function thinkingLevelGlyph(level: ConfiguredThinkingLevel): string {
-	const glyphOf = (symbol: string) => symbol.split(" ")[0] ?? symbol;
-	switch (level) {
-		case AUTO_THINKING:
-			return glyphOf(theme.thinking.autoPending);
-		case ThinkingLevel.Off:
-			return theme.status.disabled;
-		case ThinkingLevel.Minimal:
-			return glyphOf(theme.thinking.minimal);
-		case ThinkingLevel.Low:
-			return glyphOf(theme.thinking.low);
-		case ThinkingLevel.Medium:
-			return glyphOf(theme.thinking.medium);
-		case ThinkingLevel.High:
-			return glyphOf(theme.thinking.high);
-		case ThinkingLevel.XHigh:
-			return glyphOf(theme.thinking.xhigh);
-		case ThinkingLevel.Max:
-			return glyphOf(theme.thinking.max);
-		case ThinkingLevel.Inherit:
-			return "";
-	}
-}
-
 /**
  * A slim role chip: `● default ◉` — solid dot for configured assignments,
  * hollow for auto-selected fallbacks, thinking glyph attached when set.
@@ -366,7 +342,7 @@ export function thinkingLevelGlyph(level: ConfiguredThinkingLevel): string {
 export function formatRoleChip(role: string, assignment: RoleAssignment, settings: Settings): string {
 	const info = getRoleInfo(role, settings);
 	const label = (info.tag ?? info.name ?? role).toLowerCase();
-	const glyph = thinkingLevelGlyph(assignment.thinkingLevel);
+	const glyph = thinkingLevelGlyph(assignment.thinkingLevel, theme);
 	const suffix = glyph ? ` ${theme.fg("dim", glyph)}` : "";
 	if (assignment.autoSelected) {
 		return theme.fg("dim", `${theme.status.shadowed} ${label}`) + suffix;
