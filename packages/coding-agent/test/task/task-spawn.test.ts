@@ -18,9 +18,10 @@ import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { getSessionSpawnSemaphore, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import type { AgentDefinition, AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/tools/hub/jobs";
@@ -156,61 +157,73 @@ describe("task spawn routing", () => {
 		expect(runSpy.mock.calls[0]?.[0].modelOverride).toEqual(["openai/gpt-4.1-mini"]);
 	});
 
-	it("projects auth fallback metadata from background progress and the settled result", async () => {
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-			agents: [taskAgent],
-			projectAgentsDir: null,
-		});
-		const progressReported = deferred();
-		const settle = deferred();
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			const progress: AgentProgress = {
-				index: 0,
-				id: options.id ?? "FallbackProjection",
-				agent: "task",
-				agentSource: "bundled",
-				status: "running",
-				task: "task prompt",
-				recentTools: [],
-				recentOutput: [],
-				toolCount: 0,
-				requests: 0,
-				tokens: 0,
-				cost: 0,
-				durationMs: 0,
-				resolvedModel: "parent/authenticated-model",
-				authFallbackUsed: true,
-			};
-			options.onProgress?.(progress);
-			progressReported.resolve();
-			await settle.promise;
-			return makeResult(options.id ?? "FallbackProjection", {
-				resolvedModel: "parent/authenticated-model",
-				authFallbackUsed: true,
+	for (const { label, runnerOverrides, expectRetained } of [
+		{
+			label: "tells the parent an isolated agent cannot be messaged instead of calling it idle",
+			runnerOverrides: {},
+			expectRetained: false,
+		},
+		{
+			// The runner keeps the workspace when captured changes could not be
+			// written; the follow-up hint must not contradict that recovery path,
+			// and a run that needs manual recovery must not be reported as a
+			// completed job.
+			label: "does not claim the worktree is gone when the runner retained it",
+			runnerOverrides: {
+				patchPath: undefined,
+				error: "Patch capture failed: EACCES. Isolation workspace retained at /wt/sandboxed/m — recover the changes from it; `omp worktree clear` reclaims it once this session has exited.",
+			},
+			expectRetained: true,
+		},
+	]) {
+		it(label, async () => {
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+				agents: [{ ...taskAgent, model: ["anthropic/claude-sonnet-4"] }],
+				projectAgentsDir: null,
 			});
-		});
-		const manager = createManager();
-		const tool = await TaskTool.create(createSession({ manager }));
-		const spawned = await tool.execute("tc-auth-fallback", {
-			agent: "task",
-			name: "FallbackProjection",
-			task: "Do the thing.",
-		} as TaskParams);
-		const jobId = spawned.details?.async?.jobId;
-		if (!jobId) throw new Error("Expected background job id");
-		const job = manager.getJob(jobId);
-		if (!job) throw new Error("Expected background job");
+			const repoRoot = "/repo-root";
+			vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({
+				repoRoot,
+				baseline: {
+					root: { repoRoot, headCommit: "HEAD", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+					nested: [],
+				},
+			});
+			vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async opts => ({
+				...makeResult(opts.agentId),
+				isolated: true,
+				patchPath: `${opts.artifactsDir}/${opts.agentId}.patch`,
+				...runnerOverrides,
+			}));
 
-		await progressReported.promise;
-		expect(job.latestDetails).toMatchObject({
-			progress: [{ resolvedModel: "parent/authenticated-model", authFallbackUsed: true }],
+			const manager = createManager();
+			const tool = await TaskTool.create(
+				createSession({ manager, settings: { "task.isolation.enabled": true, "task.isolation.apply": false } }),
+			);
+
+			const result = await tool.execute("tc-isolated", {
+				agent: "task",
+				name: "Sandboxed",
+				task: "Do the thing.",
+				isolated: true,
+			} as TaskParams);
+			const job = manager.getJob(result.details?.async?.jobId ?? "");
+			await job!.promise;
+
+			const delivered = `${job!.resultText ?? ""}${job!.errorText ?? ""}`;
+			expect(delivered).toContain("Sandboxed ran isolated and cannot be resumed or messaged");
+			expect(delivered).toContain("history://Sandboxed");
+			expect(delivered).not.toContain("is now idle");
+			expect(delivered).not.toContain("message it via");
+			expect(delivered).not.toContain("removed");
+			if (expectRetained) {
+				expect(job!.status).toBe("failed");
+				expect(delivered).toContain("Isolation workspace retained at /wt/sandboxed/m");
+			} else {
+				expect(job!.status).toBe("completed");
+			}
 		});
-		settle.resolve();
-		await job.promise;
-		expect(job.latestDetails).toMatchObject({
-			progress: [{ resolvedModel: "parent/authenticated-model", authFallbackUsed: true, status: "completed" }],
-		});
-	});
+	}
 
 	for (const { label, liveAdvisor, settledAdvisor, expectedAdvisor } of [
 		{
@@ -593,13 +606,10 @@ describe("task spawn routing", () => {
 		});
 
 		const manager = createManager();
-		const toolSession = createSession({ manager, settings: { "task.maxConcurrency": 1 } });
-		const sharedSemaphore = getSessionSpawnSemaphore(toolSession);
-		const tool = await TaskTool.create(toolSession);
+		const tool = await TaskTool.create(createSession({ manager, settings: { "task.maxConcurrency": 1 } }));
 
 		const first = await tool.execute("tc-1", { agent: "task", name: "First", task: "Work A." } as TaskParams);
 		const second = await tool.execute("tc-2", { agent: "task", name: "Second", task: "Work B." } as TaskParams);
-		expect(toolSession.spawnSemaphore).toBe(sharedSemaphore);
 		const firstJob = manager.getJob(first.details!.async!.jobId)!;
 		const secondJob = manager.getJob(second.details!.async!.jobId)!;
 
@@ -619,7 +629,6 @@ describe("task spawn routing", () => {
 		await secondJob.promise;
 		expect(firstJob.status).toBe("completed");
 		expect(secondJob.status).toBe("completed");
-		expect(toolSession.spawnSemaphore).toBe(sharedSemaphore);
 	});
 
 	it("settles a cancelled spawn while it is queued behind the semaphore", async () => {

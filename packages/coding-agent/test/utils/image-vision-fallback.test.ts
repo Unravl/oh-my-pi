@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage, completeSimple, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, completeSimple, Model } from "@oh-my-pi/pi-ai";
+import type { ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -29,7 +30,6 @@ const visionModel: Model<"openai-responses"> = buildModel({
 });
 
 const textModel: Model<"openai-responses"> = { ...visionModel, id: "gpt-4.1-mini", input: ["text"] };
-const chatVisionModel: Model<"openai-responses"> = { ...visionModel, id: "grok-4.6" };
 
 function makeCompleteStub(text: string): { calls: unknown[][]; fn: typeof completeSimple } {
 	const calls: unknown[][] = [];
@@ -58,25 +58,20 @@ function makeCompleteStub(text: string): { calls: unknown[][]; fn: typeof comple
 
 function makeDeps(
 	artifactsDir: string,
-	available: Model<"openai-responses">[],
+	available: Model<Api>[],
 	completeImpl: typeof completeSimple,
 	apiKey: string | undefined = "test-key",
-	overrides: {
-		settings?: Settings;
-		activeModel?: Model<"openai-responses">;
-	} = {},
 ): DescribeAttachedImagesDeps {
-	const activeModel = overrides.activeModel ?? textModel;
 	return {
-		activeModel,
+		activeModel: textModel,
 		modelRegistry: {
 			getAvailable: () => available,
 			getApiKey: async () => apiKey,
 			resolver: () => async () => apiKey,
 		} as unknown as DescribeAttachedImagesDeps["modelRegistry"],
-		settings: overrides.settings ?? Settings.isolated(),
+		settings: Settings.isolated(),
 		localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" },
-		activeModelString: `${activeModel.provider}/${activeModel.id}`,
+		activeModelString: `${textModel.provider}/${textModel.id}`,
 		completeImpl,
 	};
 }
@@ -155,41 +150,27 @@ describe("describeAttachedImagesForTextModel", () => {
 		const paths = blocks.map(b => b.text.match(/path="(local:\/\/[^"]+)"/)![1]);
 		expect(paths[0]).toBe(paths[1]);
 	});
-
-	it("always mode describes with modelRoles.vision, not the vision-capable chat model", async () => {
-		const stub = makeCompleteStub("from vision role");
-		const settings = Settings.isolated({
-			"images.describeMode": "always",
-			modelRoles: { vision: "openai/gpt-4o", default: "openai/grok-4.6" },
-		});
-		const blocks = await describeAttachedImagesForTextModel(
-			[{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
-			makeDeps(testDir, [chatVisionModel, visionModel], stub.fn, "test-key", {
-				settings,
-				activeModel: chatVisionModel,
-			}),
-		);
-
-		expect(stub.calls).toHaveLength(1);
-		expect((stub.calls[0]![0] as Model).id).toBe("gpt-4o");
-		expect(blocks[0]!.text).toContain("from vision role");
-	});
-
-	it("always mode does not fall back to the chat model when vision role is unset", async () => {
+	it("treats a wire-stripped completions model as text-only when resolving the vision model", async () => {
+		const stripped = buildModel({
+			id: "deepseek-v4-flash",
+			name: "deepseek-v4-flash",
+			api: "openai-completions",
+			provider: "myproxy",
+			baseUrl: "https://proxy.example.com/v1",
+			reasoning: false,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+			compat: { stripImageInput: true },
+		} as ModelSpec);
 		const stub = makeCompleteStub("should not be used");
-		const settings = Settings.isolated({
-			"images.describeMode": "always",
-			modelRoles: { default: "openai/grok-4.6" },
-		});
 		const blocks = await describeAttachedImagesForTextModel(
 			[{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
-			makeDeps(testDir, [chatVisionModel, visionModel], stub.fn, "test-key", {
-				settings,
-				activeModel: chatVisionModel,
-			}),
+			makeDeps(testDir, [stripped], stub.fn),
 		);
-
 		expect(stub.calls).toHaveLength(0);
+		expect(blocks).toHaveLength(1);
 		expect(blocks[0]!.text).toContain("No vision-capable model");
 	});
 });

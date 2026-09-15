@@ -14,8 +14,6 @@ describe("InputController tool output expansion", () => {
 			chatContainer: { children: [expandable, inert] },
 			ui: { requestRender },
 			showStatus,
-			hasActiveCouncil: () => false,
-			setCouncilPaneExpanded: vi.fn(),
 		} as unknown as InteractiveModeContext;
 
 		new InputController(ctx).toggleToolOutputExpansion();
@@ -40,8 +38,6 @@ describe("InputController tool output expansion", () => {
 			keybindings: { getDisplayString: vi.fn(() => "Alt+H") },
 			showStatus,
 			ui: { requestRender },
-			hasActiveCouncil: () => false,
-			setCouncilPaneExpanded: vi.fn(),
 		} as unknown as InteractiveModeContext;
 
 		new InputController(ctx).toggleToolOutputExpansion();
@@ -66,9 +62,8 @@ describe("InputController tool activity visibility", () => {
 		const rebuildChatFromMessages = vi.fn();
 		const set = vi.fn();
 		const clearInlineImages = vi.fn();
-		const requestRender = vi.fn();
+		const resetDisplay = vi.fn();
 		const showStatus = vi.fn();
-		const setCouncilPaneExpanded = vi.fn();
 		const setToolActivityVisible = vi.fn();
 		const ctx = {
 			hideToolActivity: false,
@@ -77,9 +72,7 @@ describe("InputController tool activity visibility", () => {
 			chatContainer: { children, clear, addChild, setToolActivityVisible },
 			rebuildChatFromMessages,
 			showStatus,
-			ui: { clearInlineImages, requestRender },
-			hasActiveCouncil: () => false,
-			setCouncilPaneExpanded,
+			ui: { clearInlineImages, resetDisplay },
 		};
 		const controller = new InputController(ctx as unknown as InteractiveModeContext) as unknown as InputController & {
 			toggleToolActivityVisibility(): void;
@@ -94,8 +87,8 @@ describe("InputController tool activity visibility", () => {
 		expect(addChild).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
 		expect(clearInlineImages).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledTimes(1);
-		expect(clearInlineImages.mock.invocationCallOrder[0]).toBeLessThan(requestRender.mock.invocationCallOrder[0]);
+		expect(resetDisplay).toHaveBeenCalledTimes(1);
+		expect(clearInlineImages.mock.invocationCallOrder[0]).toBeLessThan(resetDisplay.mock.invocationCallOrder[0]);
 		expect(showStatus).toHaveBeenLastCalledWith("Tool activity: hidden");
 		expect(setToolResultImagesVisible).toHaveBeenLastCalledWith(false);
 		expect(setToolActivityVisible).toHaveBeenLastCalledWith(false);
@@ -104,16 +97,13 @@ describe("InputController tool activity visibility", () => {
 
 		expect(ctx.hideToolActivity).toBe(false);
 		expect(ctx.toolOutputExpanded).toBe(false);
-		// Revealing tool activity collapses the council pane with it, so the pane cannot stay expanded
-		// against a collapsed transcript.
-		expect(setCouncilPaneExpanded).toHaveBeenCalledWith(false);
 		expect(set).toHaveBeenLastCalledWith("display.hideToolActivity", false);
 		expect(ctx.chatContainer.children).toEqual(children);
 		expect(clear).not.toHaveBeenCalled();
 		expect(addChild).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
 		expect(clearInlineImages).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledTimes(2);
+		expect(resetDisplay).toHaveBeenCalledTimes(2);
 		expect(showStatus).toHaveBeenLastCalledWith("Tool activity: visible");
 		expect(setToolResultImagesVisible).toHaveBeenLastCalledWith(true);
 		expect(setToolActivityVisible).toHaveBeenLastCalledWith(true);

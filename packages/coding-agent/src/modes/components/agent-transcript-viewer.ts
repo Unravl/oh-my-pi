@@ -23,7 +23,6 @@ import type { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import type { AgentRegistry, AgentStatus } from "../../registry/agent-registry";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
-import { replaceTabs, shortenPath, truncateToWidth } from "../../tools/render-utils";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { getEditorTheme, theme } from "../theme/theme";
 import { matchesSelectDown, matchesSelectUp } from "../utils/keybinding-matchers";
@@ -31,6 +30,7 @@ import type { AgentHubRemote } from "./agent-hub";
 import { ChatTranscriptBuilder } from "./chat-transcript-builder";
 import type { CouncilSummaryManifestLoader } from "./council-summary";
 import { DynamicBorder } from "./dynamic-border";
+import { sanitizeErrorLine } from "./error-block";
 import { formatContextUsage } from "./status-line/context-thresholds";
 
 export interface AgentTranscriptViewerDeps {
@@ -67,18 +67,6 @@ export interface AgentTranscriptViewerDeps {
 const POLL_MS = 250;
 
 const SENTINEL_BYTES = 4096;
-
-/** Sanitize wire-delivered error text for a single TUI row: tabs → spaces,
- *  newlines collapsed, absolute paths shortened, truncated to `maxWidth`.
- *  `#remoteError` arrives as `String(err)` from the host — it can carry
- *  multi-line stacks and absolute host paths that would break the frame's
- *  1-row accounting and leak host filesystem layout to guests. */
-function sanitizeErrorLine(text: string, maxWidth: number): string {
-	const singleLine = replaceTabs(text)
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\/[^\s'")\]]+/g, p => shortenPath(p));
-	return truncateToWidth(singleLine, Math.max(10, maxWidth));
-}
 
 interface LocalTranscriptSentinel {
 	offset: number;

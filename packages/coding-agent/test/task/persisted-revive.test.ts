@@ -90,27 +90,22 @@ async function createPersistedSession(
 	restrictToolNames?: boolean,
 	modelRole?: string,
 	advisor?: string,
-	contractOrPinModel?: boolean | { tools?: string[]; readOnly?: boolean; agent?: string },
-	tools: string[] = ["read", "yield"],
-	resolvedModel = modelRole ? "anthropic/claude-sonnet-4-5" : undefined,
+	contract?: { tools?: string[]; readOnly?: boolean; agent?: string; isolated?: boolean },
 ): Promise<string> {
-	const pinModel = typeof contractOrPinModel === "boolean" ? contractOrPinModel : undefined;
-	const contract = typeof contractOrPinModel === "object" ? contractOrPinModel : undefined;
-	const effectiveTools = contract?.tools ?? tools;
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile) throw new Error("Expected a persisted session file");
 	manager.appendSessionInit({
 		systemPrompt: "persisted prompt",
 		task: "persisted task",
-		tools: effectiveTools,
+		tools: contract?.tools ?? ["read", "yield"],
 		restrictToolNames,
 		modelRole,
-		resolvedModel,
-		pinModel,
+		resolvedModel: modelRole ? "anthropic/claude-sonnet-4-5" : undefined,
 		advisor,
 		readOnly: contract?.readOnly,
 		agent: contract?.agent,
+		isolated: contract?.isolated,
 	});
 	manager.appendMessage({
 		role: "assistant",
@@ -133,7 +128,7 @@ async function createPersistedSession(
 	return sessionFile;
 }
 
-function createFactory(cwd: string, eventBus?: EventBus, enableLsp = true) {
+function createFactory(cwd: string, eventBus?: EventBus) {
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
@@ -148,7 +143,7 @@ function createFactory(cwd: string, eventBus?: EventBus, enableLsp = true) {
 		authStorage: {} as never,
 		modelRegistry: { authStorage: {} } as ModelRegistry,
 		settings: Settings.isolated(),
-		enableLsp,
+		enableLsp: true,
 		eventBus,
 	});
 }
@@ -217,53 +212,6 @@ describe("persisted subagent revival", () => {
 		expect(activeToolNames).toEqual([["read", "yield"]]);
 	});
 
-	it("preserves an explicitly selected read-only LSP in a restricted revive while honoring the host prohibition", async () => {
-		const enabledCwd = makeTempDir("@pi-restricted-lsp-revive-");
-		const enabledFile = await createPersistedSession(enabledCwd, true, undefined, undefined, undefined, [
-			"read",
-			"lsp",
-			"yield",
-		]);
-		const captured: CreateAgentSessionOptions[] = [];
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			if (!options) throw new Error("Expected revive options");
-			captured.push(options);
-			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
-		});
-		const enabledRef = createRef(enabledFile);
-		const enabledReviver = await createFactory(enabledCwd)(enabledRef);
-		if (!enabledReviver) throw new Error("Expected restricted LSP reviver");
-		await enabledReviver(enabledRef);
-
-		const prohibitedCwd = makeTempDir("@pi-restricted-lsp-prohibited-");
-		const prohibitedFile = await createPersistedSession(prohibitedCwd, true, undefined, undefined, undefined, [
-			"read",
-			"lsp",
-			"yield",
-		]);
-		const prohibitedRef = createRef(prohibitedFile);
-		const prohibitedReviver = await createFactory(prohibitedCwd, undefined, false)(prohibitedRef);
-		if (!prohibitedReviver) throw new Error("Expected host-prohibited LSP reviver");
-		await prohibitedReviver(prohibitedRef);
-
-		expect(captured[0]).toMatchObject({
-			restrictToolNames: true,
-			enableLsp: true,
-			lspReadOnly: true,
-			enableMCP: false,
-			enableIrc: false,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
-		});
-		expect(captured[1]).toMatchObject({
-			restrictToolNames: true,
-			enableLsp: false,
-			lspReadOnly: true,
-			enableMCP: false,
-			enableIrc: false,
-		});
-	});
-
 	it("strips synthetic write from legacy read-only cold revival", async () => {
 		const cwd = makeTempDir("@pi-read-only-revive-");
 		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
@@ -330,6 +278,21 @@ describe("persisted subagent revival", () => {
 		expect(capturedOptions?.enableLsp).toBe(true);
 		expect(capturedOptions?.mcpManager).toBe(hostileMcp);
 		expect(capturedOptions?.customTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
+	});
+
+	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {
+		// Isolated runs are never resumable: the worktree is merged + cleaned,
+		// and the parent is told messaging is impossible. A retained workspace
+		// (capture/persist failure) still passes the cwd probe, so the stamped
+		// contract — not directory existence — must gate revival. Otherwise a
+		// restart + Hub message revives the agent in the parent cwd, outside
+		// isolation.
+		const cwd = makeTempDir("@pi-isolated-revive-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, { isolated: true });
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd)(ref);
+		expect(reviver).toBeUndefined();
 	});
 
 	it("restores the persisted agent definition name on cold revival so agent-scoped rules keep matching", async () => {
@@ -473,54 +436,6 @@ describe("persisted subagent revival", () => {
 
 		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
 		expect(capturedOptions?.modelPatternAuthFallback).toBe("anthropic/claude-sonnet-4-5");
-	});
-
-	it("preserves pinned model policy across a cold revive", async () => {
-		const cwd = makeTempDir("@pi-pinned-model-revive-");
-		const sessionFile = await createPersistedSession(cwd, false, "review-fast", undefined, true);
-		let capturedOptions: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			capturedOptions = options;
-			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
-		});
-
-		const ref = createRef(sessionFile);
-		const reviver = await createFactory(cwd)(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
-		await reviver(ref);
-
-		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
-		expect(capturedOptions?.modelPatternAuthFallback).toBeUndefined();
-		expect(capturedOptions?.pinModel).toBe(true);
-		expect(capturedOptions?.settings?.get("retry.modelFallback")).toBe(true);
-		expect(capturedOptions?.settings?.get("retry.fallbackChains")).toEqual({});
-	});
-
-	it("revives a prefix-selected pinned run from its persisted concrete SDK resolution", async () => {
-		const cwd = makeTempDir("@pi-prefix-pinned-revive-");
-		const sessionFile = await createPersistedSession(
-			cwd,
-			false,
-			undefined,
-			undefined,
-			true,
-			["read", "yield"],
-			"runtime-provider/runtime-model",
-		);
-		let capturedOptions: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			capturedOptions = options;
-			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
-		});
-
-		const ref = createRef(sessionFile);
-		const reviver = await createFactory(cwd)(ref);
-		if (!reviver) throw new Error("Expected prefix-pinned reviver");
-		await reviver(ref);
-
-		expect(capturedOptions?.modelPattern).toBe("runtime-provider/runtime-model");
-		expect(capturedOptions?.pinModel).toBe(true);
-		expect(capturedOptions?.modelPatternAuthFallback).toBeUndefined();
 	});
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
