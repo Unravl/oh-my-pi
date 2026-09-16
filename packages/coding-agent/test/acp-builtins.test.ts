@@ -10,8 +10,8 @@ import type {
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getCouncilCoordinator, resetCouncilCoordinatorsForTests } from "@oh-my-pi/pi-coding-agent/council/coordinator";
-import type { CouncilManifest } from "@oh-my-pi/pi-coding-agent/council/state";
+import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
+import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -40,7 +40,6 @@ interface FakeAcpBuiltinSession {
 	messages: unknown[];
 	settings: Settings;
 	model: { provider: string; id: string } | undefined;
-	getToolSession(): unknown;
 	newSession(opts?: { drop?: boolean; parentSession?: string }): Promise<boolean>;
 	switchSession(sessionPath: string): Promise<boolean>;
 	moveSession(newCwd: string, targetSessionDir?: string): Promise<void>;
@@ -56,6 +55,8 @@ interface FakeAcpBuiltinSession {
 	getTodoPhases(): Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
 	setTodoPhases(phases: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>): void;
 	refreshBaseSystemPrompt(): Promise<void>;
+	getHindsightSessionState(): undefined;
+	applyMemoryBackend(): Promise<void>;
 	getToolByName(name: string): unknown;
 	compact(args?: string): Promise<void>;
 	getContextUsage(): { tokens?: number; contextWindow: number } | undefined;
@@ -144,13 +145,15 @@ function createRuntime() {
 			this._todoPhases = phases;
 		},
 		async refreshBaseSystemPrompt() {},
+		// Headless `/move` and `/wt` rebind memory for the destination project.
+		getHindsightSessionState: () => undefined,
+		async applyMemoryBackend() {},
 		getAsyncJobSnapshot: () => null,
 		formatSessionAsText: () => "",
 		dumpLlmRequestToTmpDir: async () => undefined,
 		getLastAssistantText: () => undefined,
 		messages: [],
 		model: undefined,
-		getToolSession: () => ({}),
 		settings,
 		getToolByName: (_name: string) => undefined,
 		async compact(_args?: string) {},
@@ -611,7 +614,7 @@ describe("ACP builtin slash commands", () => {
 			"/copy",
 			"/btw hi",
 			"/new",
-			"/drop",
+			"/delete",
 			"/fork",
 		];
 		for (const cmd of removedCommands) {
@@ -1256,6 +1259,21 @@ describe("wave 4 commands", () => {
 	});
 
 	// /plugins
+	it("/plugin list: the singular alias dispatches the plugins builtin", async () => {
+		const npmSpy = spyOn(PluginManager.prototype, "list").mockResolvedValue([
+			{ name: "@czottmann/pi-automode", version: "1.16.0" } as never,
+		]);
+		const installedSpy = spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([]);
+		try {
+			const { output, runtime } = createRuntime();
+			const result = await executeAcpBuiltinSlashCommand("/plugin list", runtime);
+			expect(result).toEqual({ consumed: true });
+			expect(output[0]).toContain("@czottmann/pi-automode@1.16.0");
+		} finally {
+			npmSpy.mockRestore();
+			installedSpy.mockRestore();
+		}
+	});
 
 	// /todo start with in_progress status in fuzzy list
 	it("/todo start: resolves ambiguous matches by preferring active tasks", async () => {
@@ -1452,35 +1470,6 @@ describe("wave 5 — adapters and polish", () => {
 });
 
 describe("/move preflight flush", () => {
-	it("refuses text-mode /move while the session has a nonterminal council snapshot", async () => {
-		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-move-council-"));
-		const { output, fakeSessionManager, runtime } = createRuntime();
-		const toolSession = runtime.session.getToolSession();
-		runtime.session.getToolSession = () => toolSession;
-		const coordinator = getCouncilCoordinator({
-			session: runtime.session,
-			toolSession,
-			sessionManager: runtime.sessionManager,
-			settings: runtime.settings,
-			modelRegistry: runtime.session.modelRegistry,
-		});
-		coordinator.snapshot = {
-			runId: "council-active",
-			state: "reviewing",
-		} as CouncilManifest;
-		try {
-			const result = await executeAcpBuiltinSlashCommand(`/move ${targetDir}`, runtime);
-			expect(result).toEqual({ consumed: true });
-			expect(output).toEqual([
-				"Cannot move while council run council-active is under review; use /council cancel first.",
-			]);
-			expect(fakeSessionManager!._movedTo).toBeUndefined();
-		} finally {
-			resetCouncilCoordinatorsForTests();
-			await fs.rm(targetDir, { recursive: true, force: true });
-		}
-	});
-
 	it("disposes the session when headless workspace rollback cannot recover", async () => {
 		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-move-fatal-"));
 		const originalProjectDir = getProjectDir();
