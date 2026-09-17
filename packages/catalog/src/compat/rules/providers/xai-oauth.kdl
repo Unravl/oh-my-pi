@@ -53,6 +53,17 @@ provider "xai-oauth" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=500000 max-tokens=500000
 		}
+		model "grok-4.7" name="Grok 4.7" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=500000 max-tokens=500000
+			// Declared on the row, not left to the revision rule: until xAI's
+			// /v1/models lists grok-4.7, applyXAIOAuthCuration injects it from the
+			// first live row (grok-build, supportsReasoningEffort=false) and
+			// mergeCuratedIntoModel would inherit that verdict, hiding the dial.
+			supports-reasoning-effort #true
+		}
 		// Text-only per the bundled catalog.
 		model "grok-4.20-multi-agent-0309" name="Grok 4.20 (Multi-Agent)" {
 			reasoning #true
@@ -118,7 +129,7 @@ provider "xai-oauth" {
 		supports-reasoning-effort #false
 	}
 	// xhigh-capable SKUs keep xhigh unmapped.
-	models "grok-4.6*" "grok-4.20-multi-agent*" priority=1 {
+	models "grok-4.6*" "grok-4.7*" "grok-4.20-multi-agent*" priority=1 {
 		reasoning-effort-map {
 			minimal "low"
 		}

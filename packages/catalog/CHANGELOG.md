@@ -7,6 +7,7 @@
 - Added `deepseek-v4.1-flash-expires-on-0910` to the DeepSeek catalog with the same pricing, limits, and thinking levels as V4 Flash.
 - Added DeepSeek cost estimates that follow published peak/off-peak rates.
 - Added dated, announced price changes to the catalog, so rates switch on their effective date (e.g. DeepSeek Pro moving to Flash rates).
+- Added Grok 4.7 to the xAI Grok OAuth (SuperGrok) model picker.
 
 ### Changed
 
