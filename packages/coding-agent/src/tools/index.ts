@@ -34,7 +34,8 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { AgentOutputManager } from "../task/output-manager";
 import type { Semaphore } from "../task/parallel";
-import { type AgentDefinition, canSpawnAtDepth, type StructuredSubagentSchemaMode } from "../task/types";
+import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
+import { type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
@@ -63,9 +64,11 @@ import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import type { CouncilAdjudicationHandler, PlanProposalHandler } from "./resolve";
+import { COUNCIL_DEVICE_NAME, councilRenderer } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
-import { type TodoPhase, TodoTool } from "./todo";
+import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { TodoTool } from "./todo";
 import { WriteTool } from "./write";
 import { isMountableUnderXdev, type XdevState } from "./xdev";
 import { YieldTool } from "./yield";
@@ -73,13 +76,19 @@ import { YieldTool } from "./yield";
 export * from "../edit";
 export * from "../goals";
 export * from "../lsp";
-export * from "../session/streaming-output";
+export * from "@oh-my-pi/pi-tui/tools/streaming-output";
 export * from "../task";
 export * from "../web/search";
 export * from "./ask";
 export * from "./ast-edit";
 export * from "./ast-grep";
 export * from "./bash";
+export type {
+	BashToolDetails,
+	BashRenderArgs,
+	BashRenderContext,
+	ShellRendererConfig,
+} from "@oh-my-pi/pi-tui/tools/bash";
 export * from "./browser";
 export * from "./checkpoint";
 export * from "./computer";
@@ -94,6 +103,19 @@ export * from "./gh";
 export * from "./glob";
 export * from "./grep";
 export * from "./hub";
+export type {
+	HubOp,
+	HubPeerInfo,
+	HubListStatus,
+	HubRosterCounts,
+	JobSnapshot,
+	CancelStatus,
+	CancelOutcome,
+	AgentActivitySnapshot,
+	CoordinationDetails,
+	HubDetails,
+	HubRenderArgs,
+} from "@oh-my-pi/pi-tui/tools/hub";
 export * from "./image-gen";
 export * from "./learn";
 export * from "./manage-skill";
@@ -104,15 +126,30 @@ export * from "./memory-retain";
 export * from "./read";
 export * from "./report-tool-issue";
 export * from "./resolve";
-export * from "./review";
+export type {
+	FindingPriority,
+	FindingPriorityInfo,
+	FindingDetails,
+	SubmitReviewDetails,
+} from "@oh-my-pi/pi-tui/tools/task";
 export * from "./security-scan";
 export * from "./think";
 export * from "./todo";
 export * from "./tts";
 export * from "./vibe";
+export type { VibeToolDetails } from "@oh-my-pi/pi-tui/tools/vibe";
 export * from "./write";
 export * from "./xdev";
 export * from "./yield";
+
+// Fork: the council adjudication device (`xd://council`) renders through a
+// renderer that lives here, not in @oh-my-pi/pi-tui. Chain it onto the tui
+// renderer registry after that module has installed its own lookup — importing
+// `toolRenderers` guarantees the tui module (and its lookup) evaluated first.
+import { setXdevRendererLookup } from "@oh-my-pi/pi-tui/tools/xdev";
+import { toolRenderers } from "@oh-my-pi/pi-tui/tools";
+setXdevRendererLookup(name => (name === COUNCIL_DEVICE_NAME ? councilRenderer : toolRenderers[name]));
+
 
 /** Tool type (AgentTool from pi-ai) */
 export type Tool = AgentTool<any, any, any>;
@@ -831,3 +868,26 @@ export async function createTools(session: ToolSession, toolNames?: string[]): P
 
 	return tools;
 }
+
+export type { AskToolDetails, QuestionResult } from "@oh-my-pi/pi-tui/tools/ask";
+export type {
+	TodoStatus,
+	TodoOperation,
+	TodoItem,
+	TodoPhase,
+	TodoCompletionTransition,
+	TodoToolDetails,
+	CollapsedTodoSelection,
+} from "@oh-my-pi/pi-tui/tools/todo";
+export type { ThinkRenderArgs } from "@oh-my-pi/pi-tui/tools/think";
+// ResolutionDeviceName comes from the `export *` of ./resolve above: the fork's
+// union includes the council device, so it must not be shadowed by pi-tui's.
+export type { ResolveDetails } from "@oh-my-pi/pi-tui/tools/resolve";
+export type {
+	GhToolDetails,
+	GhPrCheckoutSummary,
+	GhRunWatchJobDetails,
+	GhRunWatchRunDetails,
+	GhRunWatchFailedLogDetails,
+	GhRunWatchViewDetails,
+} from "@oh-my-pi/pi-tui/tools/github";

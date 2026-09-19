@@ -16,7 +16,7 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { shouldDescribeAttachedImages } from "../utils/image-describe-mode";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { describeAttachedImagesForTextModel, resolveVisionModel } from "../utils/image-vision-fallback";
-import { blobExtensionForImageMimeType } from "./blob-store";
+import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";

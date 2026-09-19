@@ -1,4 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
+import { type AdvisorSeverity, type AdvisorNote } from "@oh-my-pi/pi-tui/chat/messages";
+export { type AdvisorSeverity, type AdvisorNote, type AdvisorMessageDetails } from "@oh-my-pi/pi-tui/chat/messages";
 import type {
 	AgentIdentity,
 	AgentTelemetryConfig,
@@ -20,8 +22,6 @@ const adviseSchema = type({
 
 export type AdviseParams = typeof adviseSchema.infer;
 
-export type AdvisorSeverity = "nit" | "concern" | "blocker";
-
 export interface AdviseDetails {
 	note: string;
 	severity?: AdvisorSeverity;
@@ -29,23 +29,15 @@ export interface AdviseDetails {
 	advisor?: string;
 }
 
-/** One queued advice note. */
-export interface AdvisorNote {
-	note: string;
-	severity?: AdvisorSeverity;
-	/** Which configured advisor produced this note (omitted for the default advisor). */
-	advisor?: string;
-	/**
-	 * Display selector of the model that produced this note
-	 * (`provider/id[@upstream][:effort]`). Display-only: never serialized into
-	 * the agent-facing `<advisory>` bytes.
-	 */
-	model?: string;
-}
-
-/** Details payload on the batched `advisor` custom message rendered in the transcript. */
-export interface AdvisorMessageDetails {
-	notes: AdvisorNote[];
+declare module "@oh-my-pi/pi-tui/chat/messages" {
+	interface AdvisorNote {
+		/**
+		 * Display selector of the model that produced this note
+		 * (`provider/id[@upstream][:effort]`). Display-only: never serialized into
+		 * the agent-facing `<advisory>` bytes.
+		 */
+		model?: string;
+	}
 }
 
 /**

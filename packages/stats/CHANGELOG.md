@@ -5,6 +5,12 @@
 ### Fixed
 
 - Fixed historical cost estimates after a scheduled price change: usage is estimated at the request's own time, and charges recorded at the time are preserved.
+## [18.2.5] - 2026-09-17
+
+### Fixed
+
+- Improved session and fork-detection polling performance, reducing unnecessary filesystem and database work when monitoring sessions.
+
 ## [18.2.1] - 2026-09-15
 
 ### Fixed
