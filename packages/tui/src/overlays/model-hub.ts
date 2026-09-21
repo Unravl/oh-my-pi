@@ -16,6 +16,7 @@ import { parseModelString, splitUpstreamRouting, formatModelSelectorValue } from
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { MODEL_KINDS, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { Component, TUI } from "../tui";
 import { extractPrintableText, matchesKey } from "../keys";
 import { fuzzyFilter } from "../fuzzy";
@@ -354,6 +355,9 @@ function countActiveCouncilMembers(
 	}
 	return count;
 }
+const MODEL_KIND_TABS: ReadonlyArray<"all" | ModelKind> = ["all", ...MODEL_KINDS];
+const ROLE_TABS = ["all", "chat", "kind"] as const;
+type RoleTab = (typeof ROLE_TABS)[number];
 
 /**
  * Providers already auto-refreshed this process. Selecting a provider fetches
@@ -382,6 +386,9 @@ export class ModelHubComponent implements Component {
 	#roles: RoleAssignments = {};
 	#availableItems: ModelBrowserItem[] = [];
 	#recentItems: ModelBrowserItem[] = [];
+	#candidateItems: ModelBrowserItem[] = [];
+	#modelKindTab: "all" | ModelKind = "all";
+	#roleTab: RoleTab = "all";
 	#configError: string | undefined;
 	#councilMembers: CouncilMemberSetting[] = [];
 	#councilRosterRoleIds = new Set<string>();
@@ -469,7 +476,8 @@ export class ModelHubComponent implements Component {
 		} else if (entry.kind === "provider" && entry.locked && this.#assigning === null) {
 			lines.push(...this.#renderLockedView(entry, width, rows - 1));
 		} else {
-			this.#browser.setMaxVisible(rows - 1 - 5);
+			lines.push(this.#renderModelKindTabs(width));
+			this.#browser.setMaxVisible(rows - 2 - 5);
 			this.#browser.setFocused(this.#focus === "list");
 			lines.push(...this.#browser.render(width));
 		}
@@ -760,7 +768,7 @@ export class ModelHubComponent implements Component {
 
 	/** Resolve every known role: configured values first, auto-selection for the rest. */
 	#reloadRoles(autoCandidates: ReadonlyArray<Model>): void {
-		const allModels = this.#scopedModels.length > 0 ? autoCandidates : this.#registry.getAll();
+		const allModels = this.#scopedModels.length > 0 ? autoCandidates : this.#registry.getAll("all");
 		this.#roles = resolveRoleAssignments(this.#settings, allModels, autoCandidates);
 	}
 
@@ -779,9 +787,9 @@ export class ModelHubComponent implements Component {
 		} else {
 			const loadError = this.#registry.getError();
 			this.#configError = loadError ? String(loadError) : undefined;
-			allModels = this.#registry.getAll();
+			allModels = this.#registry.getAll("all");
 			try {
-				availableModels = this.#registry.getAvailable();
+				availableModels = this.#registry.getAvailable("all");
 			} catch (error) {
 				this.#configError = error instanceof Error ? error.message : String(error);
 				availableModels = [];
@@ -1004,18 +1012,18 @@ export class ModelHubComponent implements Component {
 		switch (entry.kind) {
 			case "recent":
 				this.#browser.setShowProvider(true);
-				this.#browser.setItems([...this.#recentItems]);
+				this.#setCandidateItems(this.#recentItems);
 				break;
 			case "provider": {
 				if (entry.locked) {
 					// Assign-mode renders the browser regardless of scope; a locked
 					// provider contributes nothing selectable.
-					this.#browser.setItems([]);
+					this.#setCandidateItems([]);
 					break;
 				}
 				const providerId = entry.providerId;
 				this.#browser.setShowProvider(false);
-				this.#browser.setItems(this.#availableItems.filter(item => item.provider === providerId));
+				this.#setCandidateItems(this.#availableItems.filter(item => item.provider === providerId));
 				break;
 			}
 			case "roles": {
@@ -1029,9 +1037,23 @@ export class ModelHubComponent implements Component {
 			}
 			default:
 				this.#browser.setShowProvider(true);
-				this.#browser.setItems([...this.#availableItems]);
+				this.#setCandidateItems(this.#availableItems);
 				break;
 		}
+	}
+
+	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
+		this.#candidateItems = [...items];
+		this.#applyModelKind();
+	}
+
+	#applyModelKind(): void {
+		const kind = this.#modelKindTab;
+		this.#browser.setItems(
+			kind === "all"
+				? [...this.#candidateItems]
+				: this.#candidateItems.filter(item => modelKind(item.model) === kind),
+		);
 	}
 
 	/**
@@ -1091,12 +1113,24 @@ export class ModelHubComponent implements Component {
 	#buildRolesRows(): void {
 		const rows: RolesRow[] = [];
 		const chains = this.#fallbackChains();
-		for (const role of this.#genericRoleIds()) {
-			rows.push({ kind: "role", role });
-			const chain = chains[role] ?? [];
-			for (let i = 0; i < chain.length; i++) {
-				rows.push({ kind: "fallback", role, chainIndex: i, selector: chain[i] });
+		const appendRoles = (roles: ReadonlyArray<string>): void => {
+			for (const role of roles) {
+				rows.push({ kind: "role", role });
+				const chain = chains[role] ?? [];
+				for (let i = 0; i < chain.length; i++) {
+					rows.push({ kind: "fallback", role, chainIndex: i, selector: chain[i] });
+				}
 			}
+		};
+		const visibleRoles = this.#genericRoleIds();
+		if (this.#roleTab === "all") {
+			const chatRoles = visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === "chat");
+			const kindRoles = visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === "kind");
+			appendRoles(chatRoles);
+			if (chatRoles.length > 0 && kindRoles.length > 0) rows.push({ kind: "separator" });
+			appendRoles(kindRoles);
+		} else {
+			appendRoles(visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === this.#roleTab));
 		}
 		rows.push({ kind: "newRole" });
 		rows.push({ kind: "separator" });
@@ -1426,7 +1460,7 @@ export class ModelHubComponent implements Component {
 		const roleValue =
 			scope === "project" ? this.#settings.getProjectModelRole(role) : this.#settings.getGlobalModelRole(role);
 		const allModels =
-			this.#scopedModels.length > 0 ? this.#scopedModels.map(scoped => scoped.model) : this.#registry.getAll();
+			this.#scopedModels.length > 0 ? this.#scopedModels.map(scoped => scoped.model) : this.#registry.getAll("all");
 		const roleLookup: ModelRoleLookup = {
 			getModelRole: scopedRole =>
 				scope === "project"
@@ -1512,12 +1546,14 @@ export class ModelHubComponent implements Component {
 		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
+	/** Offer only the roles this model can actually fill (chat roles for chat models, `web` for search runners, …). */
 	#openRoleStrip(item: ModelBrowserItem): void {
 		const chips: StripChip[] = [];
 		const scopedStorage = this.#settings.modelRoleStorage === "project";
 		const scopes: readonly ModelRoleSelectionScope[] = scopedStorage ? ["project", "global"] : ["global"];
 		for (const role of this.#visibleRoleIds()) {
 			const info = this.#settings.getRoleInfo(role);
+			if (!info.accepts(item.model)) continue;
 			const assignment = this.#roles[role];
 			for (const scope of scopes) {
 				const scopedModel = scopedStorage
@@ -1554,7 +1590,10 @@ export class ModelHubComponent implements Component {
 			styled: theme.fg("muted", `fallbacks:${item.model.provider}/*`),
 			action: "fallbackProvider",
 		});
-		chips.push({ label: "fallback", styled: theme.fg("muted", "retry-fallback"), action: "fallback" });
+		// `retry-fallback` appends to the default chain, so only chat-capable models qualify.
+		if (this.#settings.getRoleInfo("default").accepts(item.model)) {
+			chips.push({ label: "fallback", styled: theme.fg("muted", "retry-fallback"), action: "fallback" });
+		}
 		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
 	}
 
@@ -1828,7 +1867,9 @@ export class ModelHubComponent implements Component {
 		this.#assigning = { kind: "role", role };
 		this.#focus = "scope";
 		this.#browser.setShowProvider(true);
-		this.#browser.setItems([...this.#availableItems]);
+		this.#setCandidateItems(
+			this.#availableItems.filter(item => this.#settings.getRoleInfo(role).accepts(item.model)),
+		);
 		this.#browser.setQuery("");
 		const current = this.#roles[role];
 		if (current) {
@@ -1841,7 +1882,7 @@ export class ModelHubComponent implements Component {
 		this.#assigning = { kind: "fallback", role, index };
 		this.#focus = "scope";
 		this.#browser.setShowProvider(true);
-		this.#browser.setItems([...this.#availableItems]);
+		this.#setCandidateItems(this.#availableItems);
 		this.#browser.setQuery("");
 		if (index !== null) {
 			const selector = this.#fallbackChains()[role]?.[index];
@@ -1859,7 +1900,7 @@ export class ModelHubComponent implements Component {
 		this.#assigning = { kind: "fallbackKey" };
 		this.#focus = "scope";
 		this.#browser.setShowProvider(true);
-		this.#browser.setItems([...this.#availableItems]);
+		this.#setCandidateItems(this.#availableItems);
 		this.#browser.setQuery("");
 	}
 
@@ -2298,6 +2339,23 @@ export class ModelHubComponent implements Component {
 	// Input
 	// ═══════════════════════════════════════════════════════════════════════
 
+	#moveModelKind(delta: -1 | 1): void {
+		const current = MODEL_KIND_TABS.indexOf(this.#modelKindTab);
+		const next = (Math.max(0, current) + delta + MODEL_KIND_TABS.length) % MODEL_KIND_TABS.length;
+		this.#modelKindTab = MODEL_KIND_TABS[next] ?? "all";
+		this.#applyModelKind();
+	}
+
+	#moveRoleTab(delta: -1 | 1): void {
+		const current = ROLE_TABS.indexOf(this.#roleTab);
+		const next = (Math.max(0, current) + delta + ROLE_TABS.length) % ROLE_TABS.length;
+		this.#roleTab = ROLE_TABS[next] ?? "all";
+		this.#roleIndex = 0;
+		this.#rolesScroll = 0;
+		this.#rolesFollowActive = true;
+		this.#buildRolesRows();
+	}
+
 	handleInput(data: string): void {
 		if (this.#assignmentPending) {
 			if (matchesSelectCancel(data)) this.#callbacks.onCancel();
@@ -2339,6 +2397,21 @@ export class ModelHubComponent implements Component {
 			if (entry.kind === "provider" && !entry.locked) {
 				this.#scheduleProviderRefresh(entry.providerId ?? "", { force: true });
 			}
+			return;
+		}
+		// Alt+←/→ cycles whichever tab strip is on screen: role tabs in the
+		// Roles view, kind tabs in every browser view. Ctrl+←/→ is unusable on
+		// macOS (Spaces shortcut). macOS terminals (ghostty, Terminal.app,
+		// iTerm) send ESC b / ESC f for Option+←/→, which parse as alt+b /
+		// alt+f — the same aliases the editor's word-motion bindings accept.
+		if (matchesKey(data, "alt+left") || matchesKey(data, "alt+b")) {
+			if (rolesView) this.#moveRoleTab(-1);
+			else this.#moveModelKind(-1);
+			return;
+		}
+		if (matchesKey(data, "alt+right") || matchesKey(data, "alt+f")) {
+			if (rolesView) this.#moveRoleTab(1);
+			else this.#moveModelKind(1);
 			return;
 		}
 
@@ -2718,8 +2791,8 @@ export class ModelHubComponent implements Component {
 					this.#rolesScroll = Math.max(0, Math.min(this.#rolesScroll + event.wheel, maxScroll));
 					this.#rolesFollowActive = false;
 					this.#roleHover = null;
-				} else if (this.#isBrowserView(entry)) {
-					this.#browser.routeMouse(event, bodyLine);
+				} else if (this.#isBrowserView(entry) && bodyLine > 0) {
+					this.#browser.routeMouse(event, bodyLine - 1);
 				}
 			}
 			return true;
@@ -2736,8 +2809,8 @@ export class ModelHubComponent implements Component {
 					: null;
 			} else {
 				this.#roleHover = null;
-				if (overBody && this.#isBrowserView(entry)) {
-					this.#browser.routeMouse(event, bodyLine);
+				if (overBody && this.#isBrowserView(entry) && bodyLine > 0) {
+					this.#browser.routeMouse(event, bodyLine - 1);
 				} else {
 					// Pointer left the browser pane: without this, the last
 					// hovered row keeps its band while the sidebar hovers too.
@@ -2781,8 +2854,8 @@ export class ModelHubComponent implements Component {
 				if (this.#lockedLoginLine !== null && bodyLine === this.#lockedLoginLine) {
 					this.#requestLogin(entry);
 				}
-			} else if (this.#isBrowserView(entry)) {
-				this.#browser.routeMouse(event, bodyLine);
+			} else if (this.#isBrowserView(entry) && bodyLine > 0) {
+				this.#browser.routeMouse(event, bodyLine - 1);
 			}
 		}
 		return true;
@@ -2847,6 +2920,24 @@ export class ModelHubComponent implements Component {
 			padTruncated: true,
 		};
 	};
+
+	#renderModelKindTabs(width: number): string {
+		const active = MODEL_KIND_TABS.indexOf(this.#modelKindTab);
+		const track = renderSegmentTrack(
+			MODEL_KIND_TABS.map(kind => ({ label: kind })),
+			Math.max(0, active),
+		);
+		return truncateToWidth(` ${theme.fg("dim", "Kind:")} ${track}  ${theme.fg("dim", "Alt+←/→")}`, width);
+	}
+
+	#renderRoleTabs(width: number): string {
+		const active = ROLE_TABS.indexOf(this.#roleTab);
+		const track = renderSegmentTrack(
+			ROLE_TABS.map(tab => ({ label: tab === "kind" ? "kinds" : tab })),
+			Math.max(0, active),
+		);
+		return truncateToWidth(` ${theme.fg("dim", "Roles:")} ${track}  ${theme.fg("dim", "Alt+←/→")}`, width);
+	}
 
 	#statusRow(width: number): string {
 		if (this.#assignmentPending) {
@@ -3059,7 +3150,8 @@ export class ModelHubComponent implements Component {
 	#renderRolesView(width: number, rows: number): string[] {
 		const lines: string[] = [];
 		this.#rolesLineToRow.clear();
-		const viewportRows = Math.max(1, rows - 3);
+		lines.push(this.#renderRoleTabs(width));
+		const viewportRows = Math.max(1, rows - 4);
 		this.#rolesViewportRows = viewportRows;
 		const maxScroll = Math.max(0, this.#rolesRows.length - viewportRows);
 		if (this.#rolesFollowActive) {
@@ -3305,7 +3397,7 @@ export class ModelHubComponent implements Component {
 		const catalogCount = entry.catalogCount ?? 0;
 		if (catalogCount > 0) {
 			lines.push(truncateToWidth(theme.fg("dim", `  ${catalogCount} models in catalog:`), width));
-			const preview = this.#scopedModels.length > 0 ? [] : this.#registry.getAll();
+			const preview = this.#scopedModels.length > 0 ? [] : this.#registry.getAll("all");
 			for (const model of preview) {
 				if (model.provider !== entry.providerId) continue;
 				if (lines.length >= rows) break;
@@ -3332,17 +3424,17 @@ export class ModelHubComponent implements Component {
 		if (this.#assigning !== null) {
 			switch (this.#assigning.kind) {
 				case "fallback":
-					return "Enter pick fallback · ↑/↓ providers · type to search · Esc cancel";
+					return "Enter pick fallback · ↑/↓ providers · type to search · Alt+←/→ kind · Esc cancel";
 				case "fallbackKey":
-					return "Enter pick the protected model · ↑/↓ providers · type to search · Esc cancel";
+					return "Enter pick the protected model · ↑/↓ providers · type to search · Alt+←/→ kind · Esc cancel";
 				default:
-					return "Enter assign · ↑/↓ providers · type to search · Esc cancel";
+					return "Enter assign · ↑/↓ providers · type to search · Alt+←/→ kind · Esc cancel";
 			}
 		}
 		const entry = this.#activeEntry();
 		if (entry.kind === "roles") {
 			if (this.#focus !== "list") {
-				return "↑/↓ providers · → roles · Esc close";
+				return "↑/↓ providers · → roles · Alt+←/→ tabs · Esc close";
 			}
 			const row = this.#rolesRows[this.#roleIndex];
 			if (row?.kind === "councilNotice") {
@@ -3389,7 +3481,7 @@ export class ModelHubComponent implements Component {
 		}
 		const arrows = this.#focus === "scope" ? "↑/↓ providers · → models" : "↑/↓ models · ← providers";
 		const refresh = entry.kind === "provider" ? " · F5 refresh" : "";
-		return `Enter assign roles · ${arrows} · type to search${refresh} · Esc close`;
+		return `Enter assign roles · ${arrows} · type to search · Alt+←/→ kind${refresh} · Esc close`;
 	}
 
 	#renderFooter(width: number): string {

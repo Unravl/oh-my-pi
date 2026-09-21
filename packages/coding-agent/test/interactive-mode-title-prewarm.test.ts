@@ -86,31 +86,52 @@ describe("InteractiveMode tiny-title prewarm", () => {
 		tempDir.removeSync();
 	});
 
-	/**
-	 * `init()` defers the prewarm through `setImmediate` so the spawn syscall cannot land ahead of
-	 * the first paint. Drain one immediate turn before asserting: whether the callback has already
-	 * fired when `init()` resolves depends on how many event-loop yields happen to remain in it,
-	 * which is incidental and shifts with unrelated module-graph changes.
-	 */
-	const flushImmediates = () => new Promise<void>(resolve => setImmediate(resolve));
-
-	it("prewarms the configured local worker on startup for an unnamed session", async () => {
-		session.settings.set("providers.tinyModel", "lfm2.5-230m");
+	it("prewarms the configured local tiny role on startup for an unnamed session", async () => {
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
 
 		await mode.init();
-		await flushImmediates();
+		// The prewarm call is deferred behind a setImmediate queued during
+		// init() (see interactive-mode.ts); init()'s own awaits are promise
+		// microtasks that can resolve without yielding to the immediate
+		// queue, so the prewarm may not have fired yet when init() settles.
+		// Flush one immediate tick before asserting.
+		const immediateFlushed = Promise.withResolvers<void>();
+		setImmediate(immediateFlushed.resolve);
+		await immediateFlushed.promise;
 
 		expect(prewarm).toHaveBeenCalledWith("lfm2.5-230m");
 	});
 
 	it("does not prewarm when the session is already named", async () => {
-		session.settings.set("providers.tinyModel", "lfm2.5-230m");
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
 		vi.spyOn(mode.sessionManager, "getSessionName").mockReturnValue("resumed-session");
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
 
 		await mode.init();
-		await flushImmediates();
+
+		expect(prewarm).not.toHaveBeenCalled();
+	});
+
+	it("does not prewarm an unconfigured default row", async () => {
+		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
+
+		await mode.init();
+		const immediateFlushed = Promise.withResolvers<void>();
+		setImmediate(immediateFlushed.resolve);
+		await immediateFlushed.promise;
+
+		expect(prewarm).not.toHaveBeenCalled();
+	});
+
+	it("does not prewarm a paid tiny role", async () => {
+		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
+		session.settings.setModelRole("tiny", "anthropic/claude-haiku-4-5");
+
+		await mode.init();
+		const immediateFlushed = Promise.withResolvers<void>();
+		setImmediate(immediateFlushed.resolve);
+		await immediateFlushed.promise;
 
 		expect(prewarm).not.toHaveBeenCalled();
 	});
