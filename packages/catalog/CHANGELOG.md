@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [18.2.8] - 2026-09-21
+
 ### Added
 
 - Added `deepseek-v4.1-flash-expires-on-0910` to the DeepSeek catalog with the same pricing, limits, and thinking levels as V4 Flash.

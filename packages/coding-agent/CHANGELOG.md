@@ -4,6 +4,12 @@
 
 ### Added
 
+- `find` (and `omp find`) accepts an `omp://` docs scope: `omp://` searches every embedded harness doc and `omp://<file>.md` searches one, reporting hits as canonical `omp://` URLs that `read` opens directly, including with `:start-end` selectors ([#12758](https://github.com/can1357/oh-my-pi/pull/12758) by [@H4vC](https://github.com/H4vC)).
+
+## [18.2.8] - 2026-09-21
+
+### Added
+
 - Added comprehensive browser automation tools for accessibility auditing, React inspection, console and network monitoring, performance tracing, semantic DOM queries, tab management, screen recording with cursor overlays, downloads, custom initialization scripts, persistent storage, and WebMCP cross-frame tool discovery.
 - Added support for buffered cloud transcription with OpenAI-compatible models.
 - Added visual change detection for video processing, including FFMPEG analysis and SVG overlays.
