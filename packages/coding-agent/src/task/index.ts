@@ -1140,6 +1140,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										? nextProgress.resolvedModelIsFallback
 										: undefined;
 									progress.advisor = nextProgress.advisor ?? progress.advisor;
+									progress.resolvedModelRoute = nextProgress.resolvedModelRoute ?? progress.resolvedModelRoute;
 									progress.authFallbackUsed = nextProgress.authFallbackUsed ?? progress.authFallbackUsed;
 									progress.tokens = nextProgress.tokens;
 									progress.requests = nextProgress.requests;
@@ -1184,9 +1185,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
 							const singleResult = result.details?.results[0];
 							// A missing result means the sync path failed at the tool level
-							// (results: []) — treat it as a failure, not success.
+							// (results: []) — treat it as a failure, not success. A runner
+							// error on a zero exit (changes captured but not landed, or a
+							// retained workspace) is a failure too: the work needs manual
+							// recovery, which a "completed" job would hide. Mirrors the sync
+							// path's status derivation.
 							const resultFailed =
-								!singleResult || (singleResult.aborted ?? false) || singleResult.exitCode !== 0;
+								!singleResult ||
+								(singleResult.aborted ?? false) ||
+								singleResult.exitCode !== 0 ||
+								singleResult.error !== undefined;
 							progress.status = singleResult?.aborted ? "aborted" : resultFailed ? "failed" : "completed";
 							progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - startedAt);
 							progress.tokens = singleResult?.tokens ?? 0;
@@ -1199,6 +1207,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							progress.retryState = undefined;
 							progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 							progress.advisor = singleResult?.advisor ?? progress.advisor;
+							progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
 							if (singleResult?.resolvedModel) {
 								progress.resolvedModel = singleResult.resolvedModel;
 								progress.resolvedModelIdentity = singleResult.resolvedModelIdentity;
