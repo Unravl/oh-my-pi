@@ -14,6 +14,7 @@
  *
  * URL forms:
  * - history:// - Index of all registry + on-disk agents (id, status, kind, last activity)
+ * - history://?status=parked&limit=32 - bounded, caller-root-scoped peer roster
  * - history://<agentId> - Concise markdown transcript of that agent
  * - history://current/full - Full, caller-bound current branch history (experimental)
  */
@@ -21,7 +22,9 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { IrcBus } from "../irc/bus";
+import { LIST_STATUS_ORDER } from "@oh-my-pi/pi-tui/tools/irc";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import {
 	bashExecutionToText,
@@ -299,7 +302,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// root's scan must not be served (or listed as known) in its place.
 		// The refresh is latched per root, so a settled roster never re-scans.
 		let rootSessionFile: string | undefined;
-		if (agentId && context?.sessionFile) {
+		if (context?.sessionFile) {
 			rootSessionFile = await ensurePersistedRoster(registry, context.sessionFile);
 		}
 		// On-disk fallbacks below scan the caller root's artifact directory
@@ -311,7 +314,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const visible = registry.list().filter(ref => ref.kind !== "advisor");
 
 		if (!agentId) {
-			const content = await this.#renderIndex(visible);
+			const content = url.search
+				? this.#renderPeers(url, visible, rootSessionFile, context?.session?.getAgentId?.())
+				: await this.#renderIndex(visible);
 			return {
 				url: url.href,
 				content,
@@ -396,6 +401,59 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			sourcePath: sessionFile,
 			notes: ["Source: session file (read-only, unregistered)"],
 		};
+	}
+
+	/** Bounded peer roster; bare history:// remains the full upstream index. */
+	#renderPeers(url: InternalUrl, refs: AgentRef[], rootSessionFile: string | undefined, selfId?: string): string {
+		for (const key of url.searchParams.keys()) {
+			if (key !== "status" && key !== "limit") throw new Error(`Unknown history:// roster option: ${key}`);
+		}
+		const status = url.searchParams.get("status");
+		if (status !== null && status !== "running" && status !== "idle" && status !== "parked")
+			throw new Error('history:// status must be "running", "idle", or "parked".');
+		const limitRaw = url.searchParams.get("limit");
+		const requestedLimit = limitRaw === null ? 32 : Number(limitRaw);
+		if (!Number.isInteger(requestedLimit) || requestedLimit <= 0)
+			throw new Error("history:// limit must be a positive integer.");
+		const limit = Math.min(requestedLimit, 100);
+		const counts = { running: 0, idle: 0, parked: 0 };
+		const selected: AgentRef[] = [];
+		for (const ref of refs) {
+			if (ref.id === selfId || ref.status === "aborted" || !isCurrentSessionRosterRef(ref, rootSessionFile))
+				continue;
+			if (ref.status === "running" || ref.status === "idle" || ref.status === "parked") {
+				counts[ref.status]++;
+				if (status ? ref.status === status : ref.status !== "parked") selected.push(ref);
+			}
+		}
+		selected.sort(
+			(a, b) =>
+				(LIST_STATUS_ORDER[a.status] ?? 9) - (LIST_STATUS_ORDER[b.status] ?? 9) ||
+				b.lastActivity - a.lastActivity,
+		);
+		const shown = selected.slice(0, limit);
+		const lines = [
+			`# Peers — running ${counts.running}, idle ${counts.idle}, parked ${counts.parked}; shown ${shown.length}, truncated ${selected.length - shown.length}`,
+			"",
+		];
+		for (const ref of shown) {
+			const unread = IrcBus.global().unreadCount(ref.id);
+			lines.push(
+				`- ${ref.id} [${ref.displayName} · ${ref.kind} · ${ref.status}] — ` +
+					[
+						ref.activity || undefined,
+						unread > 0 ? `unread ${unread}` : undefined,
+						ref.parentId ? `parent ${ref.parentId}` : undefined,
+						`active ${formatAgo(ref.lastActivity)}`,
+					]
+						.filter(Boolean)
+						.join(", "),
+			);
+		}
+		if (counts.parked) {
+			lines.push("", 'Parked identities: `read history://?status=parked`; `write agent://<id>` revives one.');
+		}
+		return `${lines.join("\n")}\n`;
 	}
 
 	async #renderIndex(refs: AgentRef[]): Promise<string> {

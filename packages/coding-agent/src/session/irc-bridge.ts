@@ -1,10 +1,9 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "../irc/bus";
-import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/hub";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
-import ircAutoReplyTemplate from "../prompts/system/irc-autoreply.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -24,7 +23,7 @@ export interface IrcBridgeHost {
 	runEphemeralTurn(args: { promptText: string }): Promise<{ replyText: string }>;
 }
 
-/** Owns incoming IRC queues, the session's non-interrupting aside queue, injection, and side-channel auto-replies. */
+/** Owns incoming IRC queues and the session's non-interrupting aside queue. */
 export class IrcBridge {
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -33,7 +32,7 @@ export class IrcBridge {
 	 *  Pooled turns must not flush these (no observer would reply to the sender);
 	 *  they resume into a monitored wake once the contract clears. */
 	#deferredWakes: AgentMessage[] = [];
-	/** In-flight replies owed to peers: side-channel auto-replies and wake-turn relays. */
+	/** In-flight wake-turn relays owed to peers. */
 	readonly #pendingReplies = new Set<Promise<void>>();
 
 	constructor(host: IrcBridgeHost) {
@@ -50,12 +49,7 @@ export class IrcBridge {
 		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#deferredWakes.length > 0;
 	}
 
-	/**
-	 * Waits until every reply this session still owes a peer has settled. A
-	 * peer awaiting an answer (`send await:true`) holds its "stopped without
-	 * replying" verdict on this, so a reply produced after the terminal
-	 * `agent_end` still resolves the waiter.
-	 */
+	/** Waits until every in-flight wake-turn relay has settled. */
 	async waitForReplies(): Promise<void> {
 		while (this.#pendingReplies.size > 0) {
 			await Promise.all(this.#pendingReplies);
@@ -181,7 +175,7 @@ export class IrcBridge {
 		return messages;
 	}
 
-	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
+	/** Deliver without waiting for the wake turn; an awaited send may start a side-channel reply. */
 	async deliver(msg: IrcMessage, opts?: { expectsReply?: boolean }): Promise<"injected" | "woken"> {
 		if (this.#host.isDisposed()) throw new Error("Recipient session is disposed.");
 		const streaming = this.#host.isStreaming();
@@ -198,8 +192,8 @@ export class IrcBridge {
 			content: prompt.render(ircIncomingTemplate, {
 				from: msg.from,
 				message: msg.body,
-				replyTo: msg.replyTo ?? "",
 				autoReplied: autoReply,
+				replyTo: msg.replyTo ?? "",
 				interrupting: streaming,
 				relayOnStop,
 			}),
@@ -267,11 +261,7 @@ export class IrcBridge {
 	async #runAutoReply(msg: IrcMessage): Promise<void> {
 		try {
 			const { replyText } = await this.#host.runEphemeralTurn({
-				promptText: prompt.render(ircAutoReplyTemplate, {
-					from: msg.from,
-					message: msg.body,
-					replyTo: msg.replyTo ?? "",
-				}),
+				promptText: `<irc>\nIRC message from agent \`${msg.from}\`${msg.replyTo ? ` (replying to ${msg.replyTo})` : ""}, mid-task. Side-channel: reply briefly, directly; use available conversation context. NEVER call tools. Text delivered to \`${msg.from}\` as your answer.\n\nMessage:\n${msg.body}\n</irc>`,
 			});
 			const body = replyText.trim();
 			if (!body || this.#host.isDisposed()) return;
