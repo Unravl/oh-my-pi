@@ -2,7 +2,6 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { isAuthenticated, kNoAuth } from "../../config/model-registry";
 import { getModelMatchPreferences, resolveCliModel } from "../../config/model-resolver";
 import { councilRoleLabel } from "../../config/model-roles";
-import { getDefault } from "../../config/settings";
 import {
 	COUNCIL_ADJUDICATOR_ROLE,
 	COUNCIL_PLANNER_ROLE,
@@ -11,10 +10,11 @@ import {
 	parseCouncilConfig,
 	resolveCouncilMemberSelector,
 } from "../../council/config";
+import { DEFAULT_COUNCIL_MEMBERS, DEFAULT_COUNCIL_ROUNDS } from "../../council/settings";
 import type { CouncilCoordinator, CouncilCoordinatorHost, CouncilRunOptions } from "../../council/coordinator";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../../council/coordinator";
 import { type CouncilManifest, councilStateLabel, isCouncilTerminalState } from "../../council/state";
-import { previewLine, TRUNCATE_LENGTHS } from "../../tools/render-utils";
+import { previewLine, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { COUNCIL_USAGE } from "./council-grammar";
 import { commandConsumed } from "./parse";
@@ -316,8 +316,8 @@ async function formatCouncilConfigGuidance(runtime: SlashCommandRuntime): Promis
 		members = config.members;
 		rounds = config.rounds;
 	} catch {
-		members = getDefault("council.members");
-		rounds = getDefault("council.rounds");
+		members = DEFAULT_COUNCIL_MEMBERS;
+		rounds = DEFAULT_COUNCIL_ROUNDS;
 	}
 	const yaml = ["council:", "  members:"];
 	for (const member of members) {

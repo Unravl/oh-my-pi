@@ -5,6 +5,7 @@ import { councilRoleLabel } from "../config/model-roles";
 import { type CouncilConsultResult, runCouncilConsult } from "../council/consult";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../council/coordinator";
 import { isCouncilTerminalState } from "../council/state";
+import { cfgCouncilAutonomous, cfgCouncilTool } from "../council/settings";
 import conveneDescription from "../prompts/tools/convene.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -73,7 +74,7 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 	 */
 	get description(): string {
 		return prompt.render(conveneDescription, {
-			autonomous: this.session.settings.get("council.autonomous"),
+			autonomous: cfgCouncilAutonomous.get(this.session.settings),
 		});
 	}
 	readonly parameters = conveneSchema;
@@ -84,7 +85,7 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): ConveneTool | null {
-		return session.settings.get("council.tool") ? new ConveneTool(session) : null;
+		return cfgCouncilTool.get(session.settings) ? new ConveneTool(session) : null;
 	}
 
 	async execute(

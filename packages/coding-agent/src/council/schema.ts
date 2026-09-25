@@ -1,4 +1,4 @@
-import { parsePlanSections } from "../modes/components/plan-toc";
+import { parsePlanSections } from "@oh-my-pi/pi-tui/overlays/plan-toc";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
 import { COUNCIL_MAX_ACTIVE_REVIEWERS } from "./config";
 

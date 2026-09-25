@@ -6,9 +6,9 @@ import {
 	previewLine,
 	replaceTabs,
 	TRUNCATE_LENGTHS,
-} from "../../tools/render-utils";
-import { Ellipsis, truncateToWidth } from "../../tui";
-import { theme } from "../theme/theme";
+} from "@oh-my-pi/pi-tui/render/render-utils";
+import { Ellipsis, truncateToWidth } from "@oh-my-pi/pi-tui";
+import { theme } from "@oh-my-pi/pi-tui/theme";
 
 /** Collapse a caller-supplied fragment to a single safe, width-bounded display run. */
 function bounded(value: string, max: number): string {

@@ -5,7 +5,6 @@ import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import { getCouncilCoordinator } from "../council/coordinator";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
-import { loadSlashCommands } from "../extensibility/slash-commands";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { AgentSession, FreshSessionResult, HandoffResult } from "../session/agent-session";
@@ -910,13 +909,7 @@ async function rescopeHeadlessToCwd(runtime: SlashCommandRuntime, cwd: string): 
 	const src = discoverTitleSystemPromptFile(cwd);
 	const p = await resolvePromptInput(src, "title system prompt");
 	runtime.session.setTitleSystemPrompt(p);
-	resetCapabilities();
-	await runtime.session.refreshSkills();
-	const cmds = await loadSlashCommands({
-		cwd,
-		extensionRoots: runtime.session.effectiveExtensionRoots,
-	});
-	runtime.session.setSlashCommands(cmds);
+	await runtime.session.refreshSkillsAndCommands();
 	await runtime.refreshCommands?.();
 	await runtime.reloadPlugins();
 }

@@ -7,7 +7,7 @@ import {
 	runStructuredSubagent,
 	type StructuredSubagentResult,
 } from "../task/structured-subagent";
-import type { AgentProgress } from "../task/types";
+import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { type CouncilConsultPlan, type CouncilPreflightHost, preflightCouncilConsult } from "./preflight";
 import { COUNCIL_CONSULT_ANSWER_CHAR_LIMIT, validateCouncilConsultAnswer } from "./schema";
 import type { CouncilUsage } from "./state";

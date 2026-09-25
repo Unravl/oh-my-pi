@@ -1,19 +1,23 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Component } from "@oh-my-pi/pi-tui";
+import type { Component, TUI } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { councilRoleLabel } from "../../config/model-roles";
 import type { CouncilCoordinatorSnapshot, CouncilSoloChild } from "../../council/coordinator";
+import { cfgTerminalShowImages } from "../settings";
+import { cfgCouncilMirrorTranscript } from "../../council/settings";
+import type { Settings } from "../../config/settings";
+import type { AgentSession } from "../../session/agent-session";
 import type { SessionManager } from "../../session/session-manager";
 import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "../../task";
 import type { EventBus } from "../../utils/event-bus";
-import type { AssistantMessageComponent } from "../components/assistant-message";
+import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { createCouncilTranscriptHeaderCard } from "../components/council-transcript-message";
-import { ToolExecutionComponent } from "../components/tool-execution";
+import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import {
-	type AssistantMessageComponentContext,
+	type AssistantMessageHost,
 	createAssistantMessageComponent,
-} from "../utils/interactive-context-helpers";
-import { assistantHasVisibleContent, splitAssistantMessageToolTimeline } from "../utils/transcript-render-helpers";
+} from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
+import { assistantHasVisibleContent, splitAssistantMessageToolTimeline } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 
 type MirroredAssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 
@@ -27,7 +31,10 @@ const MIRROR_UPDATE_COALESCE_MS = 33;
 /** Segment key of the assistant text that precedes a turn's first tool call. */
 const LEAD_SEGMENT = "";
 
-export interface CouncilTranscriptMirrorContext extends AssistantMessageComponentContext {
+export interface CouncilTranscriptMirrorContext extends AssistantMessageHost {
+	readonly settings: Settings;
+	readonly ui: TUI;
+	readonly viewSession: AgentSession;
 	eventBus?: EventBus;
 	readonly sessionManager: SessionManager;
 	/** Container the mirrored blocks mount into. */
@@ -82,7 +89,7 @@ export class CouncilTranscriptMirror {
 	/** Re-read the setting and re-target on every snapshot; the coordinator owns phase transitions. */
 	sync(snapshot: CouncilCoordinatorSnapshot): void {
 		const child = snapshot.soloChild;
-		if (!child || this.#ctx.settings.get("council.mirrorTranscript") !== true) {
+		if (!child || !cfgCouncilMirrorTranscript.get(this.#ctx.settings)) {
 			this.#endPhase();
 			return;
 		}
@@ -266,14 +273,14 @@ export class CouncilTranscriptMirror {
 	}
 
 	#createToolCard(phase: MirrorPhase, toolName: string, args: unknown, toolCallId: string): ToolExecutionComponent {
-		const settings = this.#ctx.settings;
+		const showImages = cfgTerminalShowImages.get(this.#ctx.settings);
 		const component = new ToolExecutionComponent(
 			toolName,
 			args,
 			{
 				// No snapshot store or edit clipboard: those are Main's session registers, and the
 				// council roster is read-only, so nothing here renders a hashline edit preview.
-				showImages: settings.get("terminal.showImages"),
+				showImages,
 			},
 			this.#ctx.viewSession.getToolByName(toolName),
 			this.#ctx.ui,

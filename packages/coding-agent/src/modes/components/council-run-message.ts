@@ -4,8 +4,8 @@ import { type CouncilRunStats, loadCouncilAdjudications, summarizeCouncilRun } f
 import { CouncilStorage, CouncilStorageError, councilArtifactUrl } from "../../council/storage";
 import type { CustomMessage } from "../../session/messages";
 import type { ToolSession } from "../../tools";
-import { replaceTabs, shortenEmbeddedPaths } from "../../tools/render-utils";
-import { theme } from "../theme/theme";
+import { replaceTabs, shortenEmbeddedPaths } from "@oh-my-pi/pi-tui/render/render-utils";
+import { theme } from "@oh-my-pi/pi-tui/theme";
 import { renderCouncilStatsHeader } from "./council-stats";
 
 /**

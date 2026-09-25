@@ -9,6 +9,8 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { Settings } from "../config/settings";
+import { cfgImagesBlockImages } from "../modes/settings";
+import { cfgImagesDescribeMode } from "../session/settings";
 
 export type ImageDescribeMode = "auto" | "always" | "off";
 
@@ -16,7 +18,7 @@ export const IMAGE_DESCRIBE_MODES = ["auto", "always", "off"] as const;
 
 /** Minimal session surface needed to resolve the describe-on-attach gate. */
 export interface ImageDescribeModeContext {
-	settings: Pick<Settings, "get">;
+	settings: Settings;
 	model?: Pick<Model, "input">;
 }
 
@@ -26,8 +28,8 @@ export interface ImageDescribeModeContext {
  * user message; a vision-capable active model still receives the pixels.
  */
 export function shouldDescribeAttachedImages(session: ImageDescribeModeContext): boolean {
-	if (session.settings.get("images.blockImages")) return false;
-	const mode = session.settings.get("images.describeMode");
+	if (cfgImagesBlockImages.get(session.settings)) return false;
+	const mode = cfgImagesDescribeMode.get(session.settings);
 	if (mode === "off") return false;
 	if (mode === "always") return true;
 	return !!session.model && !session.model.input.includes("image");

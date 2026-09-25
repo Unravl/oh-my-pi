@@ -26,7 +26,7 @@ import { createCouncilStorage } from "../../council/storage";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSession } from "../../session/agent-session";
 import type { ToolSession } from "../../tools";
-import { previewLine, replaceTabs, TRUNCATE_LENGTHS } from "../../tools/render-utils";
+import { previewLine, replaceTabs, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import type {
 	CouncilPaneComponent,
 	CouncilPaneRowSnapshot,
@@ -34,7 +34,7 @@ import type {
 	CouncilPaneSnapshot,
 } from "../components/council-pane";
 import { renderCouncilStatsHeader } from "../components/council-stats";
-import { SPINNER_RENDER_INTERVAL_MS } from "../components/tool-execution";
+import { SPINNER_ADVANCE_MS } from "@oh-my-pi/pi-tui/components/loader";
 import { CouncilTranscriptMirror, type CouncilTranscriptMirrorContext } from "./council-transcript-mirror";
 
 interface CouncilControllerContext extends CouncilTranscriptMirrorContext {
@@ -720,7 +720,7 @@ export class CouncilController {
 			return;
 		}
 		const interval = this.#ctx.councilPane.snapshot?.rows.some(row => row.status === "running")
-			? SPINNER_RENDER_INTERVAL_MS
+			? SPINNER_ADVANCE_MS
 			: 1_000;
 		if (this.#tickTimer && this.#tickIntervalMs === interval) return;
 		this.#stopTicker();

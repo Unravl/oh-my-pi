@@ -27,6 +27,7 @@ import { extractTextContent } from "../commit/utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { expandRoleAlias, getModelMatchPreferences, resolveModelFromString } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { cfgImagesDescribeMode } from "../session/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
@@ -116,7 +117,7 @@ export function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api>
 		const model = resolveModelFromString(expanded, available, preferences);
 		return model && sendsImageInputOnWire(model) ? model : undefined;
 	};
-	if (deps.settings.get("images.describeMode") === "always") {
+	if (cfgImagesDescribeMode.get(deps.settings) === "always") {
 		return resolvePattern("@vision");
 	}
 	return (

@@ -2,7 +2,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type CouncilRunState, type CouncilUsage, councilStateBadgeLabel } from "../../council/state";
 import type { CouncilDispositionTally, CouncilRoleStats, CouncilRunStats } from "../../council/stats";
-import { formatElapsedClock } from "../../slash-commands/helpers/format";
+import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format";
 import {
 	ADVISOR_MARKER,
 	formatBadge,
@@ -13,10 +13,11 @@ import {
 	type ToolUIColor,
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
-} from "../../tools/render-utils";
-import { Ellipsis, padToWidth } from "../../tui";
-import { theme } from "../theme/theme";
-import { formatCost } from "./agent-hub-renderer";
+} from "@oh-my-pi/pi-tui/render/render-utils";
+import { Ellipsis } from "@oh-my-pi/pi-tui";
+import { padToWidth } from "@oh-my-pi/pi-tui/render/utils";
+import { theme } from "@oh-my-pi/pi-tui/theme";
+import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
 
 /**
  * Reviewer outcome labels that follow the accepted fraction. `accepted` is absent because that

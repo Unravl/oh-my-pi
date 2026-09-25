@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+
+import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 type Spy = Mock<(...args: unknown[]) => unknown>;
 type StartPendingSubmissionSpy = Mock<InteractiveModeContext["startPendingSubmission"]>;
@@ -31,6 +34,7 @@ type FakeEditor = {
 	setActionKeys(action: string, keys: string[]): void;
 	setCustomKeyHandler(key: string, handler: () => void): void;
 	clearCustomKeyHandlers(): void;
+	spaceHold: SpaceHoldGesture;
 	pendingImages: ImageContent[];
 	pendingImageLinks: (string | undefined)[];
 };
@@ -59,7 +63,6 @@ function createContext(): {
 		abortHandoff: Spy;
 		addMessageToChat: Spy;
 		cancelPendingSubmission: Spy;
-		cancelCouncilRun: Spy;
 		clearEditor: Spy;
 		clearQueue: Spy;
 		flushSync: Spy;
@@ -68,17 +71,12 @@ function createContext(): {
 		handleBtwCommand: Spy;
 		handleBtwEscape: Spy;
 		handleOmfgEscape: Spy;
-		hasActiveCouncil: Spy;
-		isCouncilAdjudicating: Spy;
 		hasActiveBtw: Spy;
 		hasActiveOmfg: Spy;
 		onInputCallback: Spy;
 		prompt: Spy;
 		requestRender: Spy;
 		resetDisplay: Spy;
-		setCouncilPaneExpanded: Spy;
-		councilPaneActive: Spy;
-		toggleCouncilPaneExpansion: Spy;
 		shutdown: Spy;
 		showStatus: Spy;
 		startPendingSubmission: StartPendingSubmissionSpy;
@@ -95,7 +93,6 @@ function createContext(): {
 	const addMessageToChat = vi.fn();
 	const cancelPendingSubmission = vi.fn(() => false);
 	const clearQueue = vi.fn(() => ({ steering: [], followUp: [] }));
-	const cancelCouncilRun = vi.fn(() => true);
 	const getQueuedMessages = vi.fn(() => ({ steering: [], followUp: [] }));
 	const onInputCallback = vi.fn();
 	const requestRender = vi.fn();
@@ -105,12 +102,7 @@ function createContext(): {
 	const sessionListeners: Array<(event: { type: string }) => void> = [];
 	const handleBtwCommand = vi.fn(async () => {});
 	const handleBtwEscape = vi.fn(() => true);
-	const hasActiveCouncil = vi.fn(() => false);
-	const isCouncilAdjudicating = vi.fn(() => false);
 	const hasActiveBtw = vi.fn(() => false);
-	const setCouncilPaneExpanded = vi.fn();
-	const councilPaneActive = vi.fn(() => false);
-	const toggleCouncilPaneExpansion = vi.fn(() => false);
 	const handleOmfgEscape = vi.fn(() => true);
 	const hasActiveOmfg = vi.fn(() => false);
 	const handleCleanseEscape = vi.fn(() => true);
@@ -134,6 +126,7 @@ function createContext(): {
 		setActionKeys: vi.fn(),
 		setCustomKeyHandler: vi.fn(),
 		clearCustomKeyHandlers: vi.fn(),
+		spaceHold: new SpaceHoldGesture(() => {}),
 		pendingImages: [],
 		pendingImageLinks: [],
 	};
@@ -144,7 +137,6 @@ function createContext(): {
 
 	const ctx = {
 		editor: editor as unknown as InteractiveModeContext["editor"],
-		chatContainer: { children: [] } as unknown as InteractiveModeContext["chatContainer"],
 		ui: {
 			requestRender,
 			resetDisplay,
@@ -224,12 +216,7 @@ function createContext(): {
 		unfocusSession: vi.fn(async () => {}),
 		focusParentSession: vi.fn(async () => {}),
 		handleSTTToggle: vi.fn(),
-		cancelCouncilRun,
-		hasActiveCouncil,
-		isCouncilAdjudicating,
-		setCouncilPaneExpanded,
-		toggleCouncilPaneExpansion,
-		councilPane: { isActive: councilPaneActive } as unknown as InteractiveModeContext["councilPane"],
+		dictationSpaceHold: vi.fn(),
 		handleBtwEscape,
 		handleBtwCommand,
 		hasActiveBtw,
@@ -255,7 +242,6 @@ function createContext(): {
 			abortHandoff,
 			addMessageToChat,
 			cancelPendingSubmission,
-			cancelCouncilRun,
 			clearQueue,
 			clearEditor: ctx.clearEditor as Spy,
 			getQueuedMessages,
@@ -264,8 +250,6 @@ function createContext(): {
 			handleBtwCommand,
 			handleBtwEscape,
 			hasActiveBtw,
-			hasActiveCouncil,
-			isCouncilAdjudicating,
 			handleOmfgEscape,
 			hasActiveOmfg,
 			onInputCallback,
@@ -275,9 +259,6 @@ function createContext(): {
 			showStatus,
 			shutdown: ctx.shutdown as Spy,
 			startPendingSubmission,
-			setCouncilPaneExpanded,
-			councilPaneActive,
-			toggleCouncilPaneExpansion,
 			updatePendingMessagesDisplay,
 		},
 		inputListeners,
@@ -718,7 +699,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("ignores double-Esc when the action is disabled", () => {
-		Settings.instance.override("doubleEscapeAction", "none");
+		cfgDoubleEscapeAction.override(Settings.instance, "none");
 		const { ctx, editor, spies } = createContext();
 		const controller = new InputController(ctx);
 
@@ -732,7 +713,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("opens the session tree on double-Esc when the action is tree", () => {
-		Settings.instance.override("doubleEscapeAction", "tree");
+		cfgDoubleEscapeAction.override(Settings.instance, "tree");
 		const { ctx, editor, spies } = createContext();
 		const controller = new InputController(ctx);
 
@@ -816,125 +797,6 @@ describe("InputController escape behavior", () => {
 		isSpeaking.mockReturnValue(false);
 		editor.onEscape?.();
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
-	});
-	it("aborts a user stream while Council is adjudicating but does not own Main", () => {
-		const { ctx, editor, spies } = createContext();
-		const council: { state: string; mainTurnOwned: boolean } = { state: "adjudicating", mainTurnOwned: false };
-		spies.hasActiveCouncil.mockReturnValue(true);
-		spies.isCouncilAdjudicating.mockImplementation(() => council.state === "adjudicating" && council.mainTurnOwned);
-		mutableSessionState(ctx).isStreaming = true;
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		editor.onEscape?.();
-
-		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
-		expect(spies.cancelCouncilRun).not.toHaveBeenCalled();
-	});
-
-	it("cancels Council when its adjudication owns Main before the streaming arm", () => {
-		const { ctx, editor, spies } = createContext();
-		const council: { state: string; mainTurnOwned: boolean } = { state: "adjudicating", mainTurnOwned: true };
-		spies.hasActiveCouncil.mockReturnValue(true);
-		spies.isCouncilAdjudicating.mockImplementation(() => council.state === "adjudicating" && council.mainTurnOwned);
-		mutableSessionState(ctx).isStreaming = true;
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		editor.onEscape?.();
-
-		expect(spies.cancelCouncilRun).toHaveBeenCalledTimes(1);
-		expect(spies.abort).not.toHaveBeenCalled();
-	});
-
-	it("cancels an idle Council before double-Esc navigation and preserves the draft", () => {
-		const { ctx, editor, spies } = createContext();
-		spies.hasActiveCouncil.mockReturnValue(true);
-		editor.setText("keep this draft");
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		editor.onEscape?.();
-
-		expect(spies.cancelCouncilRun).toHaveBeenCalledTimes(1);
-		expect(editor.getText()).toBe("keep this draft");
-		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
-	});
-
-	it("retains ordinary double-Esc navigation when no Council exists", () => {
-		const { ctx, editor, spies } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		editor.onEscape?.();
-		editor.onEscape?.();
-
-		expect(spies.cancelCouncilRun).not.toHaveBeenCalled();
-		// `doubleEscapeAction` defaults to `rewind`; Council must not swallow it.
-		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
-		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
-	});
-
-	it("cancels adjudication before loop-mode streaming", () => {
-		const { ctx, editor, spies } = createContext();
-		const pauseLoop = vi.fn();
-		ctx.loopModeEnabled = true;
-		ctx.pauseLoop = pauseLoop;
-		spies.hasActiveCouncil.mockReturnValue(true);
-		spies.isCouncilAdjudicating.mockReturnValue(true);
-		mutableSessionState(ctx).isStreaming = true;
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		editor.onEscape?.();
-
-		expect(spies.cancelCouncilRun).toHaveBeenCalledTimes(1);
-		expect(spies.abort).not.toHaveBeenCalled();
-		expect(pauseLoop).not.toHaveBeenCalled();
-	});
-});
-
-describe("InputController Council expansion behavior", () => {
-	it("keeps the Council pane on the shared Ctrl+O expansion lifecycle", () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		controller.toggleToolOutputExpansion();
-		expect(ctx.toolOutputExpanded).toBeTrue();
-		expect(spies.setCouncilPaneExpanded).toHaveBeenLastCalledWith(true);
-
-		controller.toggleToolOutputExpansion();
-		expect(ctx.toolOutputExpanded).toBeFalse();
-		expect(spies.setCouncilPaneExpanded).toHaveBeenLastCalledWith(false);
-	});
-
-	it("still expands an active Council when transcript tool activity is hidden", () => {
-		const { ctx, spies } = createContext();
-		ctx.hideToolActivity = true;
-		spies.hasActiveCouncil.mockReturnValue(true);
-		spies.councilPaneActive.mockReturnValue(true);
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		controller.toggleToolOutputExpansion();
-
-		expect(spies.toggleCouncilPaneExpansion).toHaveBeenCalledTimes(1);
-		expect(spies.showStatus).not.toHaveBeenCalledWith(expect.stringContaining("Tool activity is hidden"));
-	});
-
-	it("keeps the shared lifecycle for an active Council whose pane is not on screen", () => {
-		const { ctx, spies } = createContext();
-		spies.hasActiveCouncil.mockReturnValue(true);
-		spies.councilPaneActive.mockReturnValue(false);
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-
-		controller.toggleToolOutputExpansion();
-
-		expect(spies.toggleCouncilPaneExpansion).not.toHaveBeenCalled();
-		expect(spies.setCouncilPaneExpanded).toHaveBeenCalledWith(true);
-		expect(ctx.toolOutputExpanded).toBeTrue();
 	});
 });
 

@@ -19,7 +19,7 @@ import {
 	type StructuredSubagentRequest,
 	type StructuredSubagentResult,
 } from "../task/structured-subagent";
-import type { AgentProgress } from "../task/types";
+import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
 import {
 	COUNCIL_ADJUDICATOR_PROGRESS_ORDER,

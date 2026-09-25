@@ -8,6 +8,9 @@ import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 
+import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgIrcTimeoutMs } from "./settings";
+
 function coordinationErrorResult(text: string, details: CoordinationDetails): AgentToolResult<CoordinationDetails> {
 	return { content: [{ type: "text", text }], details, isError: true };
 }
@@ -15,7 +18,7 @@ function coordinationErrorResult(text: string, details: CoordinationDetails): Ag
 /** Messaging is available to subagents and to top-level sessions able to spawn peers. */
 export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
 	if (taskDepth > 0) return true;
-	const maxDepth = settings.get("task.maxRecursionDepth") ?? 2;
+	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
 }
 
@@ -74,7 +77,7 @@ export async function executeSend(
 	const suppressRelay = isBroadcast && targets.includes(MAIN_AGENT_ID);
 	const bus = IrcBus.global();
 	// Install the waiter before delivery; an idle recipient can answer on wake.
-	const timeoutMs = params.await ? normalizeIrcTimeoutMs(settings.get("irc.timeoutMs")) : undefined;
+	const timeoutMs = params.await ? normalizeIrcTimeoutMs(cfgIrcTimeoutMs.get(settings)) : undefined;
 	const replyAbort = params.await ? new AbortController() : undefined;
 	const waitCancelled = new Error("IRC await cancelled");
 	const waiting = params.await

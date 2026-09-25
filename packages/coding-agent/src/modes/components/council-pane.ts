@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { type Component, Container, matchesKey, ScrollView, visibleWidth } from "@oh-my-pi/pi-tui";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type CouncilRunState, councilStateBadgeLabel } from "../../council/state";
-import { formatElapsedClock } from "../../slash-commands/helpers/format";
+import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format";
 import {
 	ADVISOR_MARKER,
 	expandKeyHint,
@@ -16,11 +16,11 @@ import {
 	TRUNCATE_LENGTHS,
 	truncateMiddleToWidth,
 	truncateToWidth,
-} from "../../tools/render-utils";
-import { padToWidth } from "../../tui";
-import { theme } from "../theme/theme";
-import { formatCost } from "./agent-hub-renderer";
-import { sharedSpinnerFrame } from "./tool-execution";
+} from "@oh-my-pi/pi-tui/render/render-utils";
+import { padToWidth } from "@oh-my-pi/pi-tui/render/utils";
+import { theme } from "@oh-my-pi/pi-tui/theme";
+import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { sharedSpinnerFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 
 /** Shared compact-HUD row ceiling used by subagents and Council. */
 export const SUBAGENT_HUD_VISIBLE_LIMIT = 8;

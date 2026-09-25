@@ -39,8 +39,35 @@ import {
 } from "../session/messages";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
+import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import { sessionFilesFromDisk } from "./registry-helpers";
-import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, UrlCompletion } from "./types";
+import type {
+	InternalResource,
+	InternalUrl,
+	ProtocolHandler,
+	ResolveContext,
+	SchemeSpec,
+	UrlCompletion,
+} from "./types";
+
+/** Registry lookup for a `history://<id>` URL, bound to the caller's root. */
+interface RefLookup {
+	ref?: AgentRef;
+	/** Registered, non-advisor refs. */
+	visible: AgentRef[];
+	/** Caller root's artifact dir, scanned first by on-disk fallbacks. */
+	preferredArtifactDir?: string;
+}
+
+/** True for `history://current/<path>`; throws unless the route is exactly `current/full`. */
+function isCurrentFullRoute(url: InternalUrl): boolean {
+	const agentId = url.rawHost || url.hostname;
+	if (agentId.toLowerCase() !== "current" || !url.pathname || url.pathname === "/") return false;
+	if (url.pathname !== "/full" || url.search || url.hash) {
+		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+	}
+	return true;
+}
 
 /** Humanize a last-activity timestamp as `Ns/Nm/Nh/Nd ago`. */
 function formatAgo(timestamp: number): string {
@@ -265,7 +292,56 @@ export function formatCurrentBranchFullHistory(entries: readonly SessionEntry[])
  */
 export class HistoryProtocolHandler implements ProtocolHandler {
 	readonly scheme = "history";
-	readonly immutable = false;
+	readonly spec: SchemeSpec = { backing: "virtual", selectors: "lines", immutable: false, linkable: true };
+
+	promptDoc(): string {
+		return historyPromptDoc.trim();
+	}
+
+	/**
+	 * The JSONL session file the transcript is rendered from. The index and
+	 * `history://current/full` render from memory, so they locate to null, as
+	 * do live agents without a session file and unknown ids.
+	 */
+	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
+		if (isCurrentFullRoute(url)) return null;
+		const agentId = url.rawHost || url.hostname;
+		if (!agentId) return null;
+		const { ref, preferredArtifactDir } = await this.#lookup(agentId, context);
+		if (ref?.sessionFile) return ref.sessionFile;
+		if (ref?.session) return null;
+		return (await this.#findOnDisk(ref?.id ?? agentId, preferredArtifactDir))?.file ?? null;
+	}
+
+	/**
+	 * Find the registry ref for `agentId` (exact, then case-insensitive),
+	 * skipping advisor transcripts.
+	 */
+	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
+		const registry = AgentRegistry.global();
+		// A caller resolving a possibly-parked id refreshes its own root's
+		// persisted roster first: a same-named parked ref restored by another
+		// root's scan must not be served (or listed as known) in its place.
+		// The refresh is latched per root, so a settled roster never re-scans.
+		const rootSessionFile = context?.sessionFile
+			? await ensurePersistedRoster(registry, context.sessionFile)
+			: undefined;
+		// On-disk fallbacks scan the caller root's artifact directory first, so a
+		// same-named transcript restored by another root's scan never shadows
+		// this caller's own on-disk transcript.
+		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
+		// Advisor transcripts are observability-only — surfaced in the Agent Hub, never
+		// in the agent-facing roster. Hide them from the index, lookup, and completions.
+		const visible = registry.list().filter(ref => ref.kind !== "advisor");
+		let ref = registry.get(agentId);
+		if (ref?.kind === "advisor") ref = undefined;
+		if (!ref) {
+			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
+			const lower = agentId.toLowerCase();
+			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
+		}
+		return { ref, visible, preferredArtifactDir };
+	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
 		if (!context?.experimentalContextManagement) {
@@ -287,6 +363,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+		if (isCurrentFullRoute(url)) return this.#resolveCurrentFull(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (agentId.toLowerCase() === "current" && url.pathname && url.pathname !== "/") {
 			if (url.pathname !== "/full" || url.search || url.hash) {
@@ -296,26 +373,18 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			}
 			return this.#resolveCurrentFull(url, context);
 		}
-		const registry = AgentRegistry.global();
-		// A caller resolving a possibly-parked id refreshes its own root's
-		// persisted roster first: a same-named parked ref restored by another
-		// root's scan must not be served (or listed as known) in its place.
-		// The refresh is latched per root, so a settled roster never re-scans.
-		let rootSessionFile: string | undefined;
-		if (context?.sessionFile) {
-			rootSessionFile = await ensurePersistedRoster(registry, context.sessionFile);
-		}
-		// On-disk fallbacks below scan the caller root's artifact directory
-		// first, so a same-named transcript restored by another root's scan
-		// never shadows this caller's own on-disk transcript.
-		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
-		// Advisor transcripts are observability-only — surfaced in the Agent Hub, never
-		// in the agent-facing roster. Hide them from the index, lookup, and completions.
-		const visible = registry.list().filter(ref => ref.kind !== "advisor");
-
 		if (!agentId) {
+			const registry = url.search ? (context?.agentRegistry ?? AgentRegistry.global()) : AgentRegistry.global();
+			const rootSessionFile = url.search ? await ensurePersistedRoster(registry, context?.sessionFile) : undefined;
+			const visible = registry.list().filter(ref => ref.kind !== "advisor");
 			const content = url.search
-				? this.#renderPeers(url, visible, rootSessionFile, context?.session?.getAgentId?.())
+				? this.#renderPeers(
+						url,
+						visible,
+						rootSessionFile,
+						context?.session?.getAgentId?.() ?? undefined,
+						registry === AgentRegistry.global(),
+					)
 				: await this.#renderIndex(visible);
 			return {
 				url: url.href,
@@ -325,14 +394,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			};
 		}
 
-		let ref = registry.get(agentId);
-		if (ref?.kind === "advisor") ref = undefined;
-		if (!ref) {
-			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
-			const lower = agentId.toLowerCase();
-			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
-		}
-
+		const { ref, visible, preferredArtifactDir } = await this.#lookup(agentId, context);
 		if (!ref) {
 			// Registry miss — the agent may have been unregistered or lost on resume.
 			// Serve its transcript straight from disk if the session file persists.
@@ -379,32 +441,28 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * transcript from another root cannot shadow the caller's own.
 	 */
 	async #resolveFromDisk(agentId: string, preferredArtifactDir?: string): Promise<InternalResource | undefined> {
-		const files = await sessionFilesFromDisk(preferredArtifactDir);
-		const lower = agentId.toLowerCase();
-		let matchedId: string | undefined;
-		let sessionFile: string | undefined;
-		for (const [id, file] of files) {
-			if (id === agentId || id.toLowerCase() === lower) {
-				matchedId = id;
-				sessionFile = file;
-				if (id === agentId) break;
-			}
-		}
-		if (!matchedId || !sessionFile) return undefined;
-		const messages = await loadSessionMessagesReadOnly(sessionFile);
-		const content = formatSessionHistoryMarkdown(messages, { title: `${matchedId} (on disk)` });
+		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
+		if (!match) return undefined;
+		const messages = await loadSessionMessagesReadOnly(match.file);
+		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
 		return {
 			url: "",
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			sourcePath: sessionFile,
+			sourcePath: match.file,
 			notes: ["Source: session file (read-only, unregistered)"],
 		};
 	}
 
 	/** Bounded peer roster; bare history:// remains the full upstream index. */
-	#renderPeers(url: InternalUrl, refs: AgentRef[], rootSessionFile: string | undefined, selfId?: string): string {
+	#renderPeers(
+		url: InternalUrl,
+		refs: AgentRef[],
+		rootSessionFile: string | undefined,
+		selfId?: string,
+		globalRegistry = true,
+	): string {
 		for (const key of url.searchParams.keys()) {
 			if (key !== "status" && key !== "limit") throw new Error(`Unknown history:// roster option: ${key}`);
 		}
@@ -437,7 +495,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			"",
 		];
 		for (const ref of shown) {
-			const unread = IrcBus.global().unreadCount(ref.id);
+			const unread = globalRegistry ? IrcBus.global().unreadCount(ref.id) : 0;
 			lines.push(
 				`- ${ref.id} [${ref.displayName} · ${ref.kind} · ${ref.status}] — ` +
 					[
@@ -454,6 +512,23 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			lines.push("", 'Parked identities: `read history://?status=parked`; `write agent://<id>` revives one.');
 		}
 		return `${lines.join("\n")}\n`;
+	}
+
+	/** On-disk `<id>.jsonl` for `agentId`: exact id wins, else the last case-insensitive match. */
+	async #findOnDisk(
+		agentId: string,
+		preferredArtifactDir?: string,
+	): Promise<{ id: string; file: string } | undefined> {
+		const files = await sessionFilesFromDisk(preferredArtifactDir);
+		const lower = agentId.toLowerCase();
+		let match: { id: string; file: string } | undefined;
+		for (const [id, file] of files) {
+			if (id === agentId || id.toLowerCase() === lower) {
+				match = { id, file };
+				if (id === agentId) break;
+			}
+		}
+		return match;
 	}
 
 	async #renderIndex(refs: AgentRef[]): Promise<string> {

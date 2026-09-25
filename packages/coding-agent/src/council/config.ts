@@ -1,8 +1,15 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { type ModelRoleLookup, resolveConfiguredModelPatterns } from "../config/model-resolver";
-import { getDefault, type Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
+import {
+	cfgCouncilAdvisorAdjudicator,
+	cfgCouncilAdvisorPlanner,
+	cfgCouncilAdvisorReviewers,
+	cfgCouncilMembers,
+	cfgCouncilRounds,
+} from "./settings";
 
-export type { CouncilMemberSetting } from "../config/settings";
+export type { CouncilMemberSetting } from "./settings";
 export const COUNCIL_ROLE_ID_MAX_LENGTH = 64;
 /** Grammar for council roster role identifiers. */
 export const COUNCIL_ROLE_ID = /^[a-z][a-z0-9]{0,63}$/;
@@ -179,7 +186,13 @@ export function resolveCouncilMemberSelector(settings: Settings, role: string): 
 function parseAdvisorFlag(settings: Settings, key: "planner" | "reviewers" | "adjudicator"): boolean {
 	const settingPath = `council.advisor.${key}` as const;
 	const raw = settings.getRawSetting(settingPath);
-	const value = raw.configured ? raw.value : getDefault(settingPath);
+	const value = raw.configured
+		? raw.value
+		: key === "planner"
+			? cfgCouncilAdvisorPlanner.get(settings)
+			: key === "reviewers"
+				? cfgCouncilAdvisorReviewers.get(settings)
+				: cfgCouncilAdvisorAdjudicator.get(settings);
 	if (typeof value !== "boolean") {
 		throw new CouncilConfigError(settingPath, `${settingPath}: expected true or false, got ${String(value)}`);
 	}
@@ -206,7 +219,7 @@ export function parseCouncilConfig(settings: Settings): CouncilConfig {
 	}
 
 	const rawMembers = settings.getRawSetting("council.members");
-	const memberValues = rawMembers.configured ? rawMembers.value : getDefault("council.members");
+	const memberValues = rawMembers.configured ? rawMembers.value : cfgCouncilMembers.get(settings);
 	if (!Array.isArray(memberValues)) {
 		throw new CouncilConfigError(
 			"council.members",
@@ -240,7 +253,7 @@ export function parseCouncilConfig(settings: Settings): CouncilConfig {
 	}
 
 	const rawRounds = settings.getRawSetting("council.rounds");
-	const rounds = rawRounds.configured ? rawRounds.value : getDefault("council.rounds");
+	const rounds = rawRounds.configured ? rawRounds.value : cfgCouncilRounds.get(settings);
 	if (rounds !== 1 && rounds !== 2) {
 		throw new CouncilConfigError("council.rounds", `council.rounds: expected 1 or 2, got ${String(rounds)}`);
 	}

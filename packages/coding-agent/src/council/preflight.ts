@@ -5,13 +5,15 @@ import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-re
 import * as modelResolver from "../config/model-resolver";
 import { councilRoleLabel } from "../config/model-roles";
 import type { Settings } from "../config/settings";
+import { cfgDefaultThinkingLevel } from "../session/settings";
 import reviewLens from "../prompts/council/lens.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import type { StructuredSubagentRequest } from "../task/structured-subagent";
 import * as subagents from "../task/structured-subagent";
-import type { ConfiguredThinkingLevel } from "../thinking";
-import * as thinking from "../thinking";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import * as thinking from "@oh-my-pi/pi-tui/thinking";
+import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import type { ToolSession } from "../tools";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
@@ -202,7 +204,8 @@ function resolvedEffort(
 	let preferred = configured;
 	if (preferred === undefined && settings !== undefined) {
 		preferred =
-			model.thinking?.defaultLevel ?? thinking.parseConfiguredThinkingLevel(settings.get("defaultThinkingLevel"));
+			model.thinking?.defaultLevel ??
+			thinking.parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
 	}
 	const concrete =
 		preferred === thinking.AUTO_THINKING
@@ -287,7 +290,7 @@ async function resolvePinnedRole(
 		);
 	}
 	const effort = resolvedEffort(resolved.model, resolved.thinkingLevel, host.settings);
-	const resolvedSelector = modelResolver.formatModelSelectorValue(
+	const resolvedSelector = formatModelSelectorValue(
 		modelResolver.formatModelStringWithRouting(resolved.model),
 		effort,
 	);
@@ -389,7 +392,7 @@ export async function preflightCouncilMainDispatch(host: CouncilPreflightHost): 
 	return {
 		model: mainModel,
 		effort,
-		selector: modelResolver.formatModelSelectorValue(modelResolver.formatModelStringWithRouting(mainModel), effort),
+		selector: formatModelSelectorValue(modelResolver.formatModelStringWithRouting(mainModel), effort),
 	};
 }
 
