@@ -660,7 +660,7 @@ export class AcpAgent implements Agent {
 		return {
 			protocolVersion: PROTOCOL_VERSION,
 			agentInfo: {
-				name: "oh-my-pi",
+				name: "omp",
 				title: "omp",
 				version: VERSION,
 			},
