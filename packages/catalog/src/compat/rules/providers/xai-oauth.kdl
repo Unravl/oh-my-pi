@@ -64,10 +64,8 @@ provider "xai-oauth" {
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=500000 max-tokens=500000
-			// Declared on the row, not left to the revision rule: until xAI's
-			// /v1/models lists grok-4.7, applyXAIOAuthCuration injects it from the
-			// first live row (grok-build, supportsReasoningEffort=false) and
-			// mergeCuratedIntoModel would inherit that verdict, hiding the dial.
+			// FORK(grok-4-7): on the row, not a rule — curation clones grok-4.7 from a live row
+			// lacking the effort dial and mergeCuratedIntoModel would inherit that verdict.
 			supports-reasoning-effort #true
 		}
 		// Text-only per the bundled catalog.

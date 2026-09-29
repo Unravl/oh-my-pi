@@ -20,6 +20,7 @@ import {
 	createMCPProxyTools,
 	createSubagentSettings,
 } from "./executor";
+import { forkReviveSessionOptions } from "./persisted-revive.fork";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -96,7 +97,6 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
-
 		return async expectedRef => {
 			// Re-open fresh on every revive: park closes the writer, so this takes
 			// the single-writer lock cleanly and restores the full message history.
@@ -150,7 +150,6 @@ export function createPersistedSubagentReviverFactory(
 			// A restricted persisted contract must not consult process-global MCP
 			// state: same-name MCP tools are untrusted capability sources.
 			const restrictToolNames = init.restrictToolNames === true;
-			const enableLsp = ctx.enableLsp && (!restrictToolNames || init.tools.includes("lsp"));
 			const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
 			const mcpProxyTools = mcpManager ? createMCPProxyTools(mcpManager) : [];
 			const { session } = await createAgentSession({
@@ -161,13 +160,11 @@ export function createPersistedSubagentReviverFactory(
 				subagentEventBus: ctx.subagentEventBus,
 				modelRegistry: ctx.modelRegistry,
 				...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-				modelPatternAuthFallback: init.pinModel ? undefined : init.resolvedModel,
-				pinModel: init.pinModel,
+				modelPatternAuthFallback: init.resolvedModel,
 				settings: subagentSettings,
 				sessionManager: reopened,
 				agentId: ref.id,
 				agentDisplayName: ref.displayName,
-				inspectOnly: ref.inspectOnly,
 				// `agents` rule scoping keys on the durable definition name (`scout`,
 				// `reviewer`, …), not the registry display label — cold-revived refs
 				// register with `displayName: id` (registry/persisted-agents.ts), so a
@@ -203,8 +200,7 @@ export function createPersistedSubagentReviverFactory(
 				// createAgentSession default to wildcard ("*").
 				spawns: init.spawns ?? "",
 				hasUI: false,
-				enableLsp,
-				lspReadOnly: restrictToolNames || undefined,
+				enableLsp: restrictToolNames ? false : ctx.enableLsp,
 				...(restrictToolNames
 					? {
 							enableIrc: false,
@@ -217,6 +213,8 @@ export function createPersistedSubagentReviverFactory(
 							mcpManager,
 							customTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						}),
+				// FORK(council): read-only granted LSP, model pinning, and inspect-only capability.
+				...forkReviveSessionOptions(init, ref, ctx.enableLsp),
 			});
 			// Clamp the active set to the persisted list: createAgentSession's
 			// `alwaysInclude` can re-add non-defaultInactive extension/custom tools

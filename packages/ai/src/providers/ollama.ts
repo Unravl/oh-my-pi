@@ -461,7 +461,7 @@ const streamOllamaOnce = (
 		const activeToolIndices = new Set<number>();
 		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
 		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
+			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools }) // FORK(stream-healing)
 			: undefined;
 		let healedToolCallEmitted = false;
 		// Once the provider streams native reasoning (`message.thinking`), drop any

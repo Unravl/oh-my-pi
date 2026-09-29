@@ -12,6 +12,8 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
+// FORK(council): load the registry field augmentations wherever the registry is compiled.
+import "./agent-registry.fork";
 
 import { MAIN_AGENT_ID, type AgentStatus, type AgentMetricsSummary } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 export { MAIN_AGENT_ID };
@@ -72,8 +74,6 @@ export interface AgentRef {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
-	/** Authoritative transcript-only capability; absent is equivalent to false. */
-	inspectOnly?: boolean;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSession | null;
@@ -103,8 +103,6 @@ export interface RegisterInput {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
-	/** Authoritative transcript-only capability; absent is equivalent to false. */
-	inspectOnly?: boolean;
 	session: AgentSession | null;
 	sessionFile?: string | null;
 	status?: AgentStatus;
@@ -153,7 +151,6 @@ export class AgentRegistry {
 			id: input.id,
 			displayName: input.displayName,
 			kind: input.kind,
-			inspectOnly: input.inspectOnly || undefined,
 			parentId: input.parentId,
 			status: input.status ?? "running",
 			session: input.session,
@@ -163,6 +160,8 @@ export class AgentRegistry {
 			activity: input.activity,
 			history: input.history,
 			lifecycle: input.lifecycle,
+			// FORK(council): transcript-only capability (see agent-registry.fork.ts).
+			inspectOnly: input.inspectOnly || undefined,
 		};
 		this.#refs.set(ref.id, ref);
 		this.#emit({ type: "registered", ref });

@@ -1,5 +1,5 @@
 import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
-import { councilRoleLabel } from "../../config/model-roles";
+import { councilRoleLabel } from "../../config/model-roles.fork";
 import {
 	type CouncilCoordinator,
 	type CouncilCoordinatorHost,
@@ -17,11 +17,22 @@ import {
 import {
 	type CouncilManifest,
 	type CouncilMemberStatus,
+	type CouncilRoundRecord,
+	COUNCIL_OUTPUT_STEMS,
 	councilStateLabel,
+	DEFAULT_COUNCIL_RUN_ORIGIN,
 	isCouncilResumableManifest,
 	isCouncilTerminalState,
+	type CouncilRunOrigin,
 } from "../../council/state";
-import { loadCouncilAdjudications, summarizeCouncilRun } from "../../council/stats";
+import {
+	adjudicatorRowStatus,
+	councilCurrentRound,
+	isPlannerFailurePhase,
+	loadCouncilAdjudications,
+	plannerRowStatus,
+	summarizeCouncilRun,
+} from "../../council/stats";
 import { createCouncilStorage } from "../../council/storage";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSession } from "../../session/agent-session";
@@ -112,48 +123,40 @@ function liveMemberStatus(progress: CouncilMemberLiveProgress): CouncilPaneRowSt
 	}
 }
 
-function plannerStatus(manifest: CouncilManifest): CouncilPaneRowStatus {
-	if (manifest.state === "dispatching") return "queued";
-	if (manifest.state === "planning") return "running";
-	if (manifest.planVersions.some(version => version.kind === "draft")) return "succeeded";
-	if (manifest.state === "failed") return "failed";
-	if (manifest.state === "cancelling" || manifest.state === "interrupted") return "interrupted";
-	return "succeeded";
-}
-
-function adjudicatorStatus(manifest: CouncilManifest): CouncilPaneRowStatus {
-	switch (manifest.state) {
-		case "adjudicating":
-			return "running";
-		case "awaiting-main":
-			// Not queued: Council is blocked on the user's own turn, and the pane says so.
-			return "waiting";
-		// `publishing`: adjudication is already done while the plan is written, and a `default`
-		// branch here used to regress the row from running back to queued for that whole window.
-		case "publishing":
-		case "completed":
-		case "completed-degraded":
-			return "succeeded";
-		case "cancelling":
-		case "interrupted":
-			return "interrupted";
-		case "failed":
-			return manifest.failure?.phase.toLowerCase().includes("planner") === true ? "queued" : "failed";
-		case "dispatching":
-		case "planning":
-		case "reviewing":
-		case "round-transition":
-			return "queued";
+/**
+ * Stats' row-status vocabulary is the pane's, except `pending` renders as `queued`: the pane row
+ * has not started, it is not merely waiting.
+ */
+function paneRowStatus(status: string): CouncilPaneRowStatus {
+	if (status === "running" || status === "succeeded" || status === "failed" || status === "interrupted") {
+		return status;
 	}
+	return "queued";
 }
 
-function currentRound(manifest: CouncilManifest): CouncilManifest["rounds"][number] | undefined {
+/**
+ * The round the pane is watching. `councilCurrentRound` (stats) resolves the shared
+ * running → pending → newest chain; the live pane adds one refinement ahead of it: an earlier
+ * round that has not yet produced its plan version (interrupted mid-review, or still being
+ * judged) is the round the operator is watching, not the queued round behind it.
+ */
+function currentRound(manifest: CouncilManifest): CouncilRoundRecord | undefined {
 	const running = manifest.rounds.find(round => round.status === "running");
 	if (running) return running;
 	const unresolved = manifest.rounds.find(
 		round => !manifest.planVersions.some(version => version.round === round.round),
 	);
-	return unresolved ?? manifest.rounds.at(-1);
+	return unresolved ?? councilCurrentRound(manifest);
+}
+
+/**
+ * The plan-review overlay titles the plan by its publication slug: the `council-` prefix plus the
+ * origin's published stem (`-plan.md` for a `/council` run, `-brief.md` for an agent-convened
+ * one), so the title always matches the stem the publisher validated the path against.
+ */
+function councilPlanApprovalTitle(outputPath: string, origin: CouncilRunOrigin | undefined): string {
+	const stem = COUNCIL_OUTPUT_STEMS[origin ?? DEFAULT_COUNCIL_RUN_ORIGIN];
+	return outputPath.replace(/^council-/, "").replace(new RegExp(`-${stem}\\.md$`), "");
 }
 
 /** The `requests`/`tokens`/`cost` triple shared by a live progress sample and a durable bucket. */
@@ -204,8 +207,11 @@ export function projectCouncilPaneSnapshot(
 ): CouncilPaneSnapshot {
 	const manifest = snapshot.manifest;
 	const round = currentRound(manifest);
-	const plannerState = plannerStatus(manifest);
-	const adjudicatorState = adjudicatorStatus(manifest);
+	const plannerState = paneRowStatus(plannerRowStatus(manifest));
+	// Pane-only state: Council is blocked on the user's own turn, and the row says so — stats' row
+	// vocabulary has no `waiting` word and would read this state as plain running.
+	const adjudicatorState =
+		manifest.state === "awaiting-main" ? "waiting" : paneRowStatus(adjudicatorRowStatus(manifest));
 	const delegated = manifest.adjudicator.mode === "delegated";
 	// The planner files its telemetry under reserved out-of-band coordinates, so its row is filled from
 	// live progress exactly like a member row. Without this the Planner row showed no activity at all.
@@ -284,7 +290,7 @@ export function projectCouncilPaneSnapshot(
 			recentOutput: plannerLive?.recentOutput,
 			...mergeRowUsage([manifest.plannerUsage, plannerLive]),
 			error:
-				manifest.failure?.phase.toLowerCase().includes("planner") === true
+				manifest.failure && isPlannerFailurePhase(manifest.failure.phase)
 					? manifest.failure.reason
 					: plannerLive?.retryState?.errorMessage,
 		},
@@ -315,9 +321,7 @@ export function projectCouncilPaneSnapshot(
 			recentOutput: delegated ? adjudicatorLive?.recentOutput : undefined,
 			...mergeRowUsage([manifest.adjudicatorUsage, adjudicatorLive]),
 			error:
-				manifest.failure && !manifest.failure.phase.toLowerCase().includes("planner")
-					? manifest.failure.reason
-					: undefined,
+				manifest.failure && !isPlannerFailurePhase(manifest.failure.phase) ? manifest.failure.reason : undefined,
 		},
 	];
 
@@ -705,7 +709,7 @@ export class CouncilController {
 		if (!this.#stillBound(generation, sessionId, coordinator)) return;
 		await this.#recordApprovalMarker(manifest.runId);
 		if (!this.#stillBound(generation, sessionId, coordinator)) return;
-		const stem = manifest.outputPath.replace(/^council-/, "").replace(/-plan\.md$/, "");
+		const stem = councilPlanApprovalTitle(manifest.outputPath, manifest.origin);
 		await this.#ctx.handlePlanApproval({ planFilePath: planUrl, title: stem, planExists: true }, { header });
 	}
 

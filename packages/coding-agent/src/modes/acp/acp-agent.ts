@@ -46,11 +46,6 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import { Settings } from "../../config/settings";
-import {
-	peekCouncilCoordinatorForSession,
-	quiesceAndReleaseCouncilForSessionTransition,
-} from "../../council/coordinator";
-import { isCouncilTerminalState } from "../../council/state";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionUIContext,
@@ -82,6 +77,13 @@ import { resolvePlanFilePath } from "../../plan-mode/plan-files";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS, TTS_LOCAL_VOICE_OPTIONS } from "../../tts/models";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import {
+	cancelAcpCouncilTurn,
+	finishAcpPromptTurn,
+	holdAcpCouncilTurn,
+	ownAcpCouncilLifecycle,
+	releaseAcpCouncilRun,
+} from "./acp-agent.fork";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
 	extractAssistantMessageText,
@@ -132,10 +134,6 @@ type PromptLifecycleError = Error & { readonly code: "ACP_SESSION_CLOSED" };
 type PromptTurnState = {
 	abortController: AbortController;
 	cancelRequested: boolean;
-	finishStarted: boolean;
-	finishResponse: PromptResponse | undefined;
-	finishError: unknown;
-	councilHoldCancellation: PromiseWithResolvers<void>;
 	settled: boolean;
 	/**
 	 * Delivery of streamed assistant `error` chunks this turn (the mapper
@@ -178,7 +176,6 @@ type ManagedSessionRecord = {
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
 	// refresh can never land after a newer configuration's tools.
 	mcpRefreshChain: Promise<void> | undefined;
-	councilRunTask: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	liveMessageId: string | undefined;
@@ -225,11 +222,6 @@ type MCPSource = {
 type MCPSourceMap = {
 	[name: string]: MCPSource;
 };
-
-export interface AcpAgentDependencies {
-	executeBuiltinSlashCommand?: typeof executeAcpBuiltinSlashCommand;
-	peekCouncilCoordinator?: typeof peekCouncilCoordinatorForSession;
-}
 
 type AcpSessionHandle = {
 	session: AgentSession;
@@ -629,8 +621,6 @@ export class AcpAgent implements Agent {
 	#connection: AgentSideConnection;
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
-	#executeBuiltinSlashCommand: typeof executeAcpBuiltinSlashCommand;
-	#peekCouncilCoordinator: typeof peekCouncilCoordinatorForSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
@@ -638,17 +628,10 @@ export class AcpAgent implements Agent {
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
-	constructor(
-		connection: AgentSideConnection,
-		createSession: CreateAcpSession,
-		initialSession?: AgentSession,
-		dependencies: AcpAgentDependencies = {},
-	) {
+	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
-		this.#executeBuiltinSlashCommand = dependencies.executeBuiltinSlashCommand ?? executeAcpBuiltinSlashCommand;
-		this.#peekCouncilCoordinator = dependencies.peekCouncilCoordinator ?? peekCouncilCoordinatorForSession;
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -881,15 +864,10 @@ export class AcpAgent implements Agent {
 
 			const converted = this.#convertPromptBlocks(params.prompt);
 			const pendingPrompt = Promise.withResolvers<PromptResponse>();
-			const councilHoldCancellation = Promise.withResolvers<void>();
-			const promptTurn: PromptTurnState = {
+			record.promptTurn = {
 				abortController: new AbortController(),
 				cancelRequested: false,
 				settled: false,
-				finishStarted: false,
-				finishResponse: undefined,
-				finishError: undefined,
-				councilHoldCancellation,
 				errorTextDelivery: undefined,
 				cleanup: undefined,
 				usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
@@ -898,19 +876,21 @@ export class AcpAgent implements Agent {
 				reject: pendingPrompt.reject,
 				promise: pendingPrompt.promise,
 			};
-			record.promptTurn = promptTurn;
 
-			promptTurn.unsubscribe = record.session.subscribe(event => {
-				this.#trackPromptEvent(record, promptTurn, event);
+			record.promptTurn.unsubscribe = record.session.subscribe(event => {
+				this.#trackPromptEvent(record, event);
 			});
+			// FORK(council): turn-scoped finish (a stale turn must never settle its successor).
+			const promptTurn = record.promptTurn;
 
 			// Autonomous turns stream without an owning promptTurn, so the implicit-cancel
 			// guard above cannot fire and a client prompt lands on AgentSession's busy
 			// guard. Type that failure for the wire instead of letting transport.ts wrap
 			// it as a generic -32603 internal error.
-			this.#runPromptOrCommand(record, promptTurn, converted.text, converted.images).catch((error: unknown) => {
+			this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
 				this.#finishPrompt(
 					record,
+					// FORK(council)
 					promptTurn,
 					undefined,
 					error instanceof AgentBusyError
@@ -956,8 +936,8 @@ export class AcpAgent implements Agent {
 		return Object.assign(new Error(message), { code: "ACP_SESSION_CLOSED" as const });
 	}
 
-	#trackPromptEvent(record: ManagedSessionRecord, promptTurn: PromptTurnState, event: AgentSessionEvent): void {
-		const handling = this.#handlePromptEvent(record, promptTurn, event).catch((error: unknown) => {
+	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		const handling = this.#handlePromptEvent(record, event).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
 		record.promptEventHandlers.add(handling);
@@ -995,40 +975,30 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(
-		record: ManagedSessionRecord,
-		commandTurn: PromptTurnState,
-		text: string,
-		images: AgentImageContent[],
-	): Promise<void> {
+	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+		const promptTurn = record.promptTurn;
+		// FORK(council): a held `/council` run outlives the command; stale callbacks must not touch a successor turn.
 		const ownsCommandTurn = (): boolean =>
-			record.promptTurn === commandTurn && !commandTurn.cancelRequested && !commandTurn.settled;
+			promptTurn !== undefined &&
+			record.promptTurn === promptTurn &&
+			!promptTurn.cancelRequested &&
+			!promptTurn.settled;
 		const skillResult = await this.#tryRunSkillCommand(record, text);
 		if (skillResult || !ownsCommandTurn()) {
 			return;
 		}
 
-		const builtinResult = await this.#executeBuiltinSlashCommand(text, {
+		const builtinResult = await executeAcpBuiltinSlashCommand(text, {
 			session: record.session,
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
 			cwd: record.session.sessionManager.getCwd(),
-			signal: commandTurn.abortController.signal,
+			signal: promptTurn?.abortController.signal,
+			// FORK(council): drop late output from a command whose turn was cancelled/replaced; `/council` holds the turn.
 			output: output => (ownsCommandTurn() ? this.#emitCommandOutput(record, output) : undefined),
 			refreshCommands: () => (ownsCommandTurn() ? this.#emitAvailableCommandsUpdate(record) : undefined),
 			reloadPlugins: () => (ownsCommandTurn() ? this.#reloadPluginState(record) : Promise.resolve()),
-			holdTurn: task => {
-				const held = task.catch((error: unknown) => {
-					logger.warn("ACP council run failed", { error });
-				});
-				if (!ownsCommandTurn()) return;
-				record.councilRunTask = held;
-				void held.then(() => {
-					if (record.councilRunTask === held) {
-						record.councilRunTask = undefined;
-					}
-				});
-			},
+			holdTurn: task => holdAcpCouncilTurn(record, task, ownsCommandTurn()),
 			keepTurnOpenUntilIdle: async () => {
 				await record.session.waitForIdle();
 				// `AgentSession.#emit()` does not await listeners, so the retried
@@ -1040,6 +1010,7 @@ export class AcpAgent implements Agent {
 				await this.#waitForPromptEventHandlers(record);
 			},
 			notifyTitleChanged: async () => {
+				// FORK(council)
 				if (!ownsCommandTurn()) return;
 				await this.#connection.sessionUpdate({
 					sessionId: record.session.sessionId,
@@ -1051,6 +1022,7 @@ export class AcpAgent implements Agent {
 				});
 			},
 			notifyConfigChanged: async () => {
+				// FORK(council)
 				if (ownsCommandTurn()) await this.#pushConfigOptionUpdate(record);
 			},
 		});
@@ -1067,13 +1039,19 @@ export class AcpAgent implements Agent {
 				if (!residualAgentInvoked) {
 					await this.#waitForExtensionUserMessages(record, residualBaseline);
 					await this.#waitForPromptEventHandlers(record);
-					this.#finishPrompt(record, commandTurn, { stopReason: "end_turn" });
+					// FORK(council)
+					this.#finishPrompt(record, promptTurn, { stopReason: "end_turn" });
 				}
 				return;
 			}
-			this.#finishPrompt(record, commandTurn, {
+			// FORK(council)
+			this.#finishPrompt(record, promptTurn, {
 				stopReason: "end_turn",
-				usage: this.#buildTurnUsage(commandTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+				usage: this.#buildTurnUsage(
+					promptTurn?.usageBaseline ??
+						this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
+					record.session.sessionManager.getUsageStatistics(),
+				),
 			});
 			return;
 		}
@@ -1085,10 +1063,11 @@ export class AcpAgent implements Agent {
 		// an async nested prompt through the extension runtime. Keep the ACP turn
 		// subscribed until those scheduled prompts and their event handlers drain;
 		// only then is `false` proof that the slash command was purely local.
+		// FORK(council)
 		if (!agentInvoked && ownsCommandTurn()) {
 			await this.#waitForExtensionUserMessages(record, extensionPromptBaseline);
 			await this.#waitForPromptEventHandlers(record);
-			this.#finishPrompt(record, commandTurn, { stopReason: "end_turn" });
+			this.#finishPrompt(record, promptTurn, { stopReason: "end_turn" });
 		}
 	}
 
@@ -1135,35 +1114,21 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Transition a still-running turn into cancellation: mark intent, drop the live-event
-	 * subscription, cancel any active council, start the bounded `abort()` race, and
-	 * resolve the ACP prompt response with `stopReason: "cancelled"`. The returned
-	 * promise is the cleanup barrier. Idempotent: a second call returns the same barrier.
+	 * subscription, start the bounded `abort()` race, and resolve the ACP prompt response
+	 * with `stopReason: "cancelled"` so the client sees acceptance immediately. The
+	 * returned promise is the cleanup barrier — it resolves when `abort()` completes and
+	 * rejects when the timeout fires. Idempotent: a second call returns the same barrier.
 	 */
 	#beginCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		if (promptTurn.cleanup) {
 			return promptTurn.cleanup;
 		}
 		promptTurn.cancelRequested = true;
-		promptTurn.councilHoldCancellation.resolve();
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
-		// Lookup-only: cancelling a turn must never *construct* a coordinator. A
-		// session that never ran Council has nothing to cancel, and building an
-		// idle one here would register a binding that outlives the cancelled turn.
-		const coordinator = this.#peekCouncilCoordinator(record.session, record.session.sessionManager.getSessionId());
-		const councilCleanup = !coordinator
-			? Promise.resolve()
-			: coordinator.executionInFlight
-				? coordinator.cancelForSessionTransition()
-				: coordinator.snapshot && !isCouncilTerminalState(coordinator.snapshot.state)
-					? coordinator.cancel().then(() => undefined)
-					: Promise.resolve();
-		void councilCleanup.catch((error: unknown) => {
-			logger.warn("ACP council cancel failed", { error });
-		});
-		record.councilRunTask = undefined;
-		const cleanup = this.#runCancelCleanup(record, promptTurn, councilCleanup);
+		const cleanup = this.#runCancelCleanup(record, promptTurn);
 		promptTurn.cleanup = cleanup;
+		// FORK(council): turn-scoped finish (a stale turn must never settle its successor).
 		this.#finishPrompt(record, promptTurn, {
 			stopReason: "cancelled",
 			usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
@@ -1171,23 +1136,20 @@ export class AcpAgent implements Agent {
 		return cleanup;
 	}
 
-	async #runCancelCleanup(
-		record: ManagedSessionRecord,
-		promptTurn: PromptTurnState,
-		councilCleanup: Promise<void>,
-	): Promise<void> {
-		const timeout = Promise.withResolvers<never>();
-		const timer = setTimeout(
-			() => timeout.reject(new Error("ACP cancel cleanup timed out")),
-			this.#cancelCleanupTimeoutMs,
-		);
+	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		let timer: NodeJS.Timeout | undefined;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(new Error("ACP cancel cleanup timed out")), this.#cancelCleanupTimeoutMs);
+		});
 		try {
+			// FORK(council): cancel any active Council run (releasing a held `/council` turn) ahead of the abort.
+			const councilCleanup = cancelAcpCouncilTurn(record, promptTurn, record.session);
 			await Promise.race([
 				Promise.all([record.session.abort({ reason: USER_INTERRUPT_LABEL }), councilCleanup]),
-				timeout.promise,
+				timeout,
 			]);
 		} finally {
-			clearTimeout(timer);
+			if (timer) clearTimeout(timer);
 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction
 			// branch matches what `#finishPrompt` saw if it ran first.
 			promptTurn.cleanup = undefined;
@@ -1399,13 +1361,8 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext);
 		session.setClientBridge(createAcpClientBridge(this.#connection, session.sessionId, this.#clientCapabilities));
-		// Own the Council lifecycle for every managed session (new, loaded, resumed,
-		// and forked all funnel through here) synchronously, before
-		// extensions or MCP servers can start a run. Installed on the AgentSession
-		// rather than the record, so an extension-driven in-place
-		// `record.session.newSession()` is covered by the same callback.
-		// `setSessionTransitionReconciler` is single-slot; this is the only install.
-		session.setSessionTransitionReconciler(() => quiesceAndReleaseCouncilForSessionTransition(session));
+		// FORK(council): own the Council lifecycle before extensions or MCP servers can start a run.
+		ownAcpCouncilLifecycle(session);
 		// `record.lifetimeUnsubscribe` is installed in `#scheduleBootstrapUpdates`
 		// so it shares the bootstrap race guard — see that comment for why.
 		try {
@@ -1433,7 +1390,6 @@ export class AcpAgent implements Agent {
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
-			councilRunTask: undefined,
 			extensionsConfigured: false,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
@@ -1494,14 +1450,14 @@ export class AcpAgent implements Agent {
 		return storedSession.path;
 	}
 
-	async #handlePromptEvent(
-		record: ManagedSessionRecord,
-		promptTurn: PromptTurnState,
-		event: AgentSessionEvent,
-	): Promise<void> {
+	async #handlePromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
+		const promptTurn = record.promptTurn;
+		if (!promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
+			return;
+		}
+		// FORK(council): re-check ownership after each await; a cancelled or replaced turn must stop here.
 		const ownsPromptTurn = (): boolean =>
 			record.promptTurn === promptTurn && !promptTurn.settled && !promptTurn.cancelRequested;
-		if (!ownsPromptTurn()) return;
 
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
@@ -1540,8 +1496,10 @@ export class AcpAgent implements Agent {
 				promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
 			}
 			await delivery;
+			// FORK(council)
 			if (!ownsPromptTurn()) return;
 		}
+		// FORK(council)
 		if (!ownsPromptTurn()) return;
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
@@ -1550,6 +1508,7 @@ export class AcpAgent implements Agent {
 
 		if (event.type === "agent_end") {
 			await this.#flushMissedFinalAssistantText(record, event);
+			// FORK(council): ownership re-checks
 			if (!ownsPromptTurn()) return;
 			await this.#flushUnreportedTurnError(record, event);
 			if (!ownsPromptTurn()) return;
@@ -1708,60 +1667,36 @@ export class AcpAgent implements Agent {
 		return record.liveMessageProgress;
 	}
 
+	// FORK(council): turn-scoped finish, deferred behind a held `/council` run (see acp-agent.fork.ts).
 	#finishPrompt(
 		record: ManagedSessionRecord,
-		promptTurn: PromptTurnState,
+		promptTurn: PromptTurnState | undefined,
 		response?: PromptResponse,
 		error?: unknown,
 	): void {
-		if (record.promptTurn !== promptTurn || promptTurn.settled) {
-			return;
-		}
-		if (
-			response !== undefined &&
-			(response.stopReason === "cancelled" || promptTurn.finishResponse?.stopReason !== "cancelled")
-		) {
-			promptTurn.finishResponse = response;
-		}
-		if (error !== undefined && promptTurn.finishError === undefined) {
-			promptTurn.finishError = error;
-		}
-		if (promptTurn.finishStarted) {
-			return;
-		}
-		promptTurn.finishStarted = true;
-		void this.#settlePromptAfterCouncil(record, promptTurn);
+		finishAcpPromptTurn(record, promptTurn, response, error, {
+			waitForEventHandlers: () => this.#waitForPromptEventHandlers(record),
+			settle: (settledResponse, settledError) => this.#settlePrompt(record, settledResponse, settledError),
+		});
 	}
 
-	async #settlePromptAfterCouncil(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
-		if (record.promptTurn !== promptTurn) return;
-		const held = record.councilRunTask;
-		if (held) {
-			await Promise.race([held, promptTurn.councilHoldCancellation.promise]);
-		}
-		if (record.promptTurn !== promptTurn) return;
-		if (!promptTurn.cancelRequested) {
-			await this.#waitForPromptEventHandlers(record);
-		}
-		if (record.promptTurn !== promptTurn) return;
-		if (record.councilRunTask === held) {
-			record.councilRunTask = undefined;
-		}
-		if (promptTurn.settled || record.promptTurn !== promptTurn) {
+	#settlePrompt(record: ManagedSessionRecord, response?: PromptResponse, error?: unknown): void {
+		const promptTurn = record.promptTurn;
+		if (!promptTurn || promptTurn.settled) {
 			return;
 		}
 		promptTurn.settled = true;
 		promptTurn.unsubscribe?.();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
 		// evicts the slot in its finally block once both flags say it's safe.
-		if (!promptTurn.cleanup) {
+		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
 			record.promptTurn = undefined;
 		}
-		if (promptTurn.finishError !== undefined) {
-			promptTurn.reject(promptTurn.finishError);
+		if (error !== undefined) {
+			promptTurn.reject(error);
 			return;
 		}
-		promptTurn.resolve(promptTurn.finishResponse ?? { stopReason: "end_turn" });
+		promptTurn.resolve(response ?? { stopReason: "end_turn" });
 	}
 
 	#resolveStopReason(
@@ -2895,7 +2830,8 @@ export class AcpAgent implements Agent {
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
 		record.lifetimeUnsubscribe?.();
-		record.councilRunTask = undefined;
+		// FORK(council): a disposed record's finish must not wait on its held Council run.
+		releaseAcpCouncilRun(record);
 		if (record.mcpManager) {
 			try {
 				await record.mcpManager.disconnectAll();

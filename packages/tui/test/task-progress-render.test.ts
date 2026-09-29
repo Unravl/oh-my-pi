@@ -679,7 +679,6 @@ describe("task progress rendering", () => {
 		expect(collapsed).toContain("5 succeeded");
 		expect(collapsed).toContain("1 failed");
 	});
-
 	it("expands tabs in task descriptions before measuring and rendering", async () => {
 		const theme = (await getThemeByName("dark"))!;
 		const description = "Inspect\trendering\tboundaries";

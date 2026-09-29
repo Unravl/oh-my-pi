@@ -3,12 +3,15 @@ import * as path from "node:path";
 import { hasFsCode, logger } from "@oh-my-pi/pi-utils";
 import { resolveLocalUrlToPath } from "../internal-urls";
 import type { ToolSession } from "../tools";
+import { COUNCIL_MAX_ROUNDS } from "./config";
 import {
 	COUNCIL_READ_FLAGS,
 	COUNCIL_STAGE_FLAGS,
 	COUNCIL_STAGE_MODE,
+	COUNCIL_TEMP_SWEEP_AGE_MS,
 	canonicalizeLocalRoot,
 	councilTempPath,
+	isCouncilTempFilename,
 	linkExclusive,
 	renameReplacing,
 	syncDirectory,
@@ -31,11 +34,28 @@ import {
 	parseCouncilManifest,
 } from "./state";
 
-export const COUNCIL_ARTIFACT_NAME_PATTERN =
-	/^(?:instructions\.json|draft\.md|round[12]\.md|[a-z][a-z0-9]{0,63}-r[12]\.json|manifest\.json)$/;
+/**
+ * Round-number digit class shared by every durable artifact grammar. Derived from the single rounds
+ * ceiling in `config.ts` so raising it cannot leave storage silently rejecting round-3 artifacts.
+ */
+const COUNCIL_ROUND_CLASS = `[1-${COUNCIL_MAX_ROUNDS}]`;
+const COUNCIL_ROUND_PLAN_SOURCE = `round${COUNCIL_ROUND_CLASS}\\.md`;
+const COUNCIL_MEMBER_REPORT_SOURCE = `[a-z][a-z0-9]{0,63}-r${COUNCIL_ROUND_CLASS}\\.json`;
+const COUNCIL_ARTIFACT_NAMES_SOURCE = `instructions\\.json|draft\\.md|${COUNCIL_ROUND_PLAN_SOURCE}|${COUNCIL_MEMBER_REPORT_SOURCE}|manifest\\.json`;
+
+export const COUNCIL_ARTIFACT_NAME_PATTERN = new RegExp(`^(?:${COUNCIL_ARTIFACT_NAMES_SOURCE})$`);
 const COUNCIL_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-const COUNCIL_FLAT_FILENAME_PATTERN =
-	/^council-(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})-(?:instructions\.json|draft\.md|round[12]\.md|[a-z][a-z0-9]{0,63}-r[12]\.json|manifest\.json)$/;
+const COUNCIL_FLAT_FILENAME_PATTERN = new RegExp(
+	`^council-(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})-(?:${COUNCIL_ARTIFACT_NAMES_SOURCE})$`,
+);
+/** Ordered artifact-name suffixes for decoding a flat `council-<runId>-<name>` URL back into parts. */
+const COUNCIL_ARTIFACT_URL_SUFFIXES = [
+	/^(.*)-(instructions\.json)$/,
+	/^(.*)-(draft\.md)$/,
+	new RegExp(`^(.*)-(${COUNCIL_ROUND_PLAN_SOURCE})$`),
+	new RegExp(`^(.*)-(${COUNCIL_MEMBER_REPORT_SOURCE})$`),
+	/^(.*)-(manifest\.json)$/,
+] as const;
 const COUNCIL_INSTRUCTION_ARTIFACT_BYTE_LIMIT = 4 * 1024 * 1024;
 
 export type CouncilStorageErrorCode =
@@ -45,6 +65,7 @@ export type CouncilStorageErrorCode =
 	| "COUNCIL_RECOVERY_CORRUPT"
 	| "COUNCIL_ARTIFACT_INVALID"
 	| "COUNCIL_ARTIFACT_HASH_MISMATCH"
+	| "COUNCIL_LOST_UPDATE"
 	| "COUNCIL_STORAGE_IO";
 
 export class CouncilStorageError extends Error {
@@ -174,12 +195,43 @@ async function assertFinalNotSymlink(filesystem: CouncilStorageFileSystem, targe
 	}
 }
 
+/**
+ * The `timestamps.updatedAt` the durable destination currently carries, or `undefined` when the
+ * destination is absent or unreadable: only a parseable manifest with a string `updatedAt` can
+ * prove divergence, and anything else is left for the rename to replace.
+ */
+async function destinationUpdatedAt(
+	filesystem: CouncilStorageFileSystem,
+	targetPath: string,
+): Promise<string | undefined> {
+	try {
+		const info = await filesystem.lstat(targetPath);
+		if (info.isSymbolicLink() || !info.isFile()) return undefined;
+		const handle = await filesystem.open(targetPath, COUNCIL_READ_FLAGS);
+		try {
+			const openedInfo = await handle.stat();
+			if (!openedInfo.isFile() || openedInfo.dev !== info.dev || openedInfo.ino !== info.ino) return undefined;
+			const parsed: unknown = JSON.parse(await handle.readFile("utf8"));
+			if (!isUnknownRecord(parsed)) return undefined;
+			const timestamps = parsed.timestamps;
+			if (!isUnknownRecord(timestamps)) return undefined;
+			const { updatedAt } = timestamps;
+			return typeof updatedAt === "string" ? updatedAt : undefined;
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
 async function durableReplace(
 	filesystem: CouncilStorageFileSystem,
 	targetPath: string,
 	content: string,
 	canonicalRoot: string,
-	options: Required<Pick<CouncilStorageOptions, "randomUUID">> & Pick<CouncilStorageOptions, "onDurabilityOperation">,
+	options: Required<Pick<CouncilStorageOptions, "randomUUID">> &
+		Pick<CouncilStorageOptions, "onDurabilityOperation"> & { expectedUpdatedAt?: string },
 ): Promise<void> {
 	const tempPath = councilTempPath(canonicalRoot, path.basename(targetPath), options.randomUUID());
 	let handle: fs.FileHandle | undefined;
@@ -191,6 +243,20 @@ async function durableReplace(
 			throw new Error("council artifact parent escapes canonical local root");
 		}
 		await assertFinalNotSymlink(filesystem, targetPath);
+		// Opt-in lost-update check: `rename` is last-rename-wins, so a writer holding a stale view of
+		// the manifest would silently clobber a concurrent checkpoint. When the caller declares the
+		// `updatedAt` it loaded, a durable manifest that has moved on aborts the write before staging.
+		if (options.expectedUpdatedAt !== undefined) {
+			const currentUpdatedAt = await destinationUpdatedAt(filesystem, targetPath);
+			if (currentUpdatedAt !== undefined && currentUpdatedAt !== options.expectedUpdatedAt) {
+				throw new CouncilStorageError(
+					"COUNCIL_LOST_UPDATE",
+					`Council checkpoint diverged on ${path.basename(targetPath)}: durable updatedAt ${JSON.stringify(
+						currentUpdatedAt,
+					)} does not match expected ${JSON.stringify(options.expectedUpdatedAt)}`,
+				);
+			}
+		}
 		handle = await filesystem.open(tempPath, COUNCIL_STAGE_FLAGS, COUNCIL_STAGE_MODE);
 		await handle.writeFile(content, "utf8");
 		await handle.sync();
@@ -246,7 +312,7 @@ async function durableCreate(
 			await linkExclusive(filesystem, tempPath, targetPath);
 		} catch (error) {
 			if (hasFsCode(error, "EEXIST")) {
-				throw new CouncilStorageError("COUNCIL_RUN_EXISTS", "Council run manifest already exists", {
+				throw new CouncilStorageError("COUNCIL_RUN_EXISTS", "Council artifact already exists", {
 					cause: error,
 				});
 			}
@@ -479,8 +545,8 @@ export class CouncilStorage {
 		};
 	}
 
-	async checkpoint(manifest: CouncilManifest): Promise<CouncilManifest> {
-		return this.#persistCheckpoint(manifest, this.#now());
+	async checkpoint(manifest: CouncilManifest, options?: { expectedUpdatedAt?: string }): Promise<CouncilManifest> {
+		return this.#persistCheckpoint(manifest, this.#now(), options?.expectedUpdatedAt);
 	}
 
 	async writeArtifact(runId: string, name: string, content: string): Promise<CouncilArtifactReference> {
@@ -500,6 +566,25 @@ export class CouncilStorage {
 				onDurabilityOperation: this.#onDurabilityOperation,
 			});
 		} catch (error) {
+			if (error instanceof CouncilStorageError && error.code === "COUNCIL_RUN_EXISTS") {
+				// Crash-retry idempotence: a previous attempt may have installed the artifact and died
+				// before its caller learned so. Adopt the installed file only when its bytes hash-match
+				// exactly what we were about to write (mirroring publication.ts's EEXIST adopt); any
+				// other content is a real collision and keeps the original error.
+				try {
+					const existing = await this.#readFileNoFollow(targetPath, canonicalRoot);
+					if (sha256CouncilContent(existing) === sha256CouncilContent(content)) {
+						return {
+							url: councilArtifactUrl(runId, name),
+							sha256: sha256CouncilContent(content),
+							bytes: Buffer.byteLength(content),
+						};
+					}
+				} catch {
+					// The installed file vanished or is unreadable; the original error is the truth.
+				}
+				throw error;
+			}
 			if (error instanceof CouncilStorageError) throw error;
 			throw new CouncilStorageError("COUNCIL_STORAGE_IO", `Could not write council artifact ${name}`, {
 				cause: error,
@@ -670,6 +755,7 @@ export class CouncilStorage {
 		} catch (error) {
 			throw new CouncilStorageError("COUNCIL_STORAGE_IO", "Could not list council runs", { cause: error });
 		}
+		await this.#sweepStaleTempFiles(canonicalRoot, names);
 		const suffix = "-manifest.json";
 		const runIds = names
 			.filter(name => name.startsWith("council-") && name.endsWith(suffix))
@@ -746,7 +832,37 @@ export class CouncilStorage {
 		return adjudications;
 	}
 
-	async #persistCheckpoint(manifest: CouncilManifest, updatedAt: string): Promise<CouncilManifest> {
+	/**
+	 * Best-effort GC of staged temp files (`councilTempPath` shape) whose writer died between stage
+	 * and rename — the in-process error paths unlink their own temp, but a crash or SIGKILL leaves
+	 * them behind forever. `list()` already readdir's the root, so it is the natural sweep point and
+	 * covers both storage staging and publication staging (the plan root is this same directory).
+	 *
+	 * Age-based, not target-presence-based: a crashed writer's target may never appear (its stage
+	 * itself failed), so presence would keep such temps forever, while a live writer's temp is
+	 * always far younger than the sweep age because staging and rename are one sub-second sequence.
+	 */
+	async #sweepStaleTempFiles(canonicalRoot: string, names: readonly string[]): Promise<void> {
+		const cutoff = Date.now() - COUNCIL_TEMP_SWEEP_AGE_MS;
+		for (const name of names) {
+			if (!isCouncilTempFilename(name)) continue;
+			const tempPath = path.join(canonicalRoot, name);
+			try {
+				const info = await this.#filesystem.lstat(tempPath);
+				if (info.mtimeMs > cutoff) continue;
+				await this.#filesystem.unlink(tempPath);
+				this.#onDurabilityOperation?.("unlink", tempPath);
+			} catch {
+				// A temp vanishing concurrently or an unreadable entry never justifies failing a listing.
+			}
+		}
+	}
+
+	async #persistCheckpoint(
+		manifest: CouncilManifest,
+		updatedAt: string,
+		expectedUpdatedAt?: string,
+	): Promise<CouncilManifest> {
 		let snapshot = parseCouncilManifest(structuredClone(manifest));
 		this.#assertManifestIdentity(snapshot);
 		snapshot.timestamps.updatedAt = updatedAt;
@@ -757,7 +873,10 @@ export class CouncilStorage {
 			await durableReplace(this.#filesystem, targetPath, `${JSON.stringify(snapshot, null, 2)}\n`, canonicalRoot, {
 				randomUUID: this.#randomUUID,
 				onDurabilityOperation: this.#onDurabilityOperation,
+				expectedUpdatedAt,
 			});
+			// Audit trail only: recovery re-reads the durable manifest file and never replays this
+			// entry. It exists so the session transcript records each checkpointed run state in order.
 			const journalSnapshot = structuredClone(snapshot);
 			this.#assertCurrentSessionIdentity();
 			this.#session.sessionManager.appendCustomEntry(COUNCIL_RUN_MESSAGE_TYPE, journalSnapshot);
@@ -1089,6 +1208,11 @@ export class CouncilStorage {
 					member.authFallbackUsed = false;
 					member.failureReason = null;
 					member.findingIds = [];
+					// Terminal-only metadata: a pending member carrying `usage` or `agentIds` is rejected
+					// by the strict parser ("pending member has terminal metadata"), so leaving them here
+					// would brick every later load and listing of this run.
+					delete member.usage;
+					delete member.agentIds;
 				}
 				continue;
 			}
@@ -1105,7 +1229,20 @@ export class CouncilStorage {
 		recovered.timestamps.updatedAt = now;
 		recovered.timestamps.finishedAt = now;
 		recovered.timestamps.interruptedAt = now;
-		return parseCouncilManifest(recovered);
+		try {
+			return parseCouncilManifest(recovered);
+		} catch (error) {
+			// The reset loop above must stay in lockstep with the strict parser; if a future manifest
+			// field drifts out of it, recovery degrades to "skip this run" under a named code instead
+			// of leaking a raw CouncilManifestError that escapes load() and bricks list().
+			throw new CouncilStorageError(
+				"COUNCIL_RECOVERY_CORRUPT",
+				`Council run ${manifest.runId} recovery produced an unparseable manifest: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+				{ cause: error },
+			);
+		}
 	}
 
 	#parseArtifactUrl(url: string): { runId: string; name: string } {
@@ -1123,14 +1260,7 @@ export class CouncilStorage {
 			);
 		}
 		const body = filename.slice("council-".length);
-		const suffixes = [
-			/^(.*)-(instructions\.json)$/,
-			/^(.*)-(draft\.md)$/,
-			/^(.*)-(round[12]\.md)$/,
-			/^(.*)-([a-z][a-z0-9]{0,63}-r[12]\.json)$/,
-			/^(.*)-(manifest\.json)$/,
-		] as const;
-		for (const pattern of suffixes) {
+		for (const pattern of COUNCIL_ARTIFACT_URL_SUFFIXES) {
 			const match = pattern.exec(body);
 			if (!match) continue;
 			const runId = match[1]!;

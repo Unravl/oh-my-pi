@@ -23,6 +23,7 @@ import {
  */
 
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import type { Api, Effort, KnownProvider, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -1010,19 +1011,6 @@ export function parseModelPattern(
 const DEFAULT_MODEL_ROLE = "default";
 const MODEL_ROLE_ALIAS_PREFIXES = [MODEL_ROLE_ALIAS_PREFIX, LEGACY_MODEL_ROLE_ALIAS_PREFIX];
 
-export interface ModelRoleLookup {
-	getModelRole(role: ModelRole | string): string | undefined;
-	/** Raw selector patterns for strict read-only validation; defaults to getModelRole. */
-	getModelRolePatterns?(role: ModelRole | string): string | string[] | undefined;
-}
-
-function getModelRolePatterns(
-	settings: ModelRoleLookup | undefined,
-	role: ModelRole | string,
-): string | string[] | undefined {
-	return settings?.getModelRolePatterns?.(role) ?? settings?.getModelRole(role);
-}
-
 function isModelRole(role: string): role is ModelRole {
 	return (MODEL_ROLE_IDS as string[]).includes(role);
 }
@@ -1045,7 +1033,7 @@ function getModelRoleAlias(value: string, settings?: ModelRoleLookup): string | 
 	if (prefixLength === undefined) return undefined;
 
 	const candidate = normalized === DEFAULT_MODEL_ROLE_ALIAS ? DEFAULT_MODEL_ROLE : normalized.slice(prefixLength);
-	if (isModelRole(candidate) || getModelRolePatterns(settings, candidate) !== undefined) return candidate;
+	if (isModelRole(candidate) || settings?.getModelRole(candidate) !== undefined) return candidate;
 	return undefined;
 }
 
@@ -1134,7 +1122,7 @@ export function rolePriorityDefaults(role: string): string[] {
 
 /** Resolve aliases inside a configured pattern list without leaking cycles to model matching. */
 function resolveNestedRolePatterns(
-	value: string | string[],
+	value: string,
 	roleDefaults: string[],
 	settings: ModelRoleLookup | undefined,
 	visited: Set<string>,
@@ -1168,7 +1156,7 @@ function resolveNestedRolePatterns(
 
 function resolveDefaultInheritedPatterns(
 	role: ModelRole,
-	configuredDefault: string | string[] | undefined,
+	configuredDefault: string | undefined,
 	roleDefaults: string[],
 	settings: ModelRoleLookup | undefined,
 	visited: Set<string>,
@@ -1181,86 +1169,43 @@ function resolveConfiguredRolePattern(
 	value: string,
 	settings?: ModelRoleLookup,
 	visited: Set<string> = new Set(),
-	fallbackToRoleDefaults = true,
 ): string[] | undefined {
 	const normalized = value.trim();
 	if (!normalized) return undefined;
 
-	const aliasPrefixLength = modelRoleAliasPrefixLength(normalized);
 	const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
 		normalized,
-		aliasPrefixLength ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+		modelRoleAliasPrefixLength(normalized) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
 		MAX_THINKING_SUFFIX_OPTIONS,
 	);
 	const role = getModelRoleAlias(aliasCandidate, settings);
-	if (!role) return aliasPrefixLength === undefined ? [normalized] : undefined;
-	const roleDefaults = fallbackToRoleDefaults && isModelRole(role) ? rolePriorityDefaults(role) : [];
-	if (visited.has(role)) {
-		// Cycled back onto a role already on this chain (e.g. reviewer → critic →
-		// reviewer): resolve to the built-in chain, preserving the requested
-		// thinking level, rather than leaking the alias. Empty when defaults are
-		// disabled, which is how the Council selector path rejects a cyclic alias.
-		return thinkingLevel
-			? roleDefaults.map(defaultPattern => `${defaultPattern}:${thinkingLevel}`)
-			: [...roleDefaults];
-	}
+	if (!role) return [normalized];
+	if (visited.has(role)) return undefined;
 	visited.add(role);
 
-	const configured = getModelRolePatterns(settings, role);
-	const configuredDefault = getModelRolePatterns(settings, DEFAULT_MODEL_ROLE);
+	const configured = settings?.getModelRole(role)?.trim();
+	const configuredDefault = settings?.getModelRole(DEFAULT_MODEL_ROLE)?.trim();
+	const roleDefaults = isModelRole(role) ? rolePriorityDefaults(role) : [];
 	const configuredFallback = isModelRole(role) ? ROLE_CONFIGURED_FALLBACK[role] : undefined;
 	const fallbackPatterns =
 		configured ||
 		!configuredFallback ||
 		(configuredFallback.configuredOnly && !settings?.getModelRole(configuredFallback.role)?.trim())
 			? undefined
-			: (
-					resolveConfiguredRolePattern(
-						formatModelRoleAlias(configuredFallback.role),
-						settings,
-						new Set(visited),
-					) ?? []
-				).flatMap(pattern => {
-					const { base, level } = splitThinkingSuffix(
-						pattern,
-						modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
-						MAX_THINKING_SUFFIX_OPTIONS,
-					);
-					const patternRole = getModelRoleAlias(base, settings);
-					if (!patternRole || !visited.has(patternRole)) return [pattern];
-					// Cyclic fallback alias (e.g. smol = "@tiny:high" while resolving
-					// @tiny): expand to the built-in chain, preserving the requested
-					// thinking level instead of dropping the suffix.
-					return level ? roleDefaults.map(defaultPattern => `${defaultPattern}:${level}`) : [];
-				});
-	const sourcePatterns = configured
-		? normalizeModelPatternList(configured)
+			: resolveConfiguredRolePattern(formatModelRoleAlias(configuredFallback.role), settings, new Set(visited));
+	const resolved = configured
+		? resolveNestedRolePatterns(configured, roleDefaults, settings, visited)
 		: fallbackPatterns
 			? fallbackPatterns
-			: fallbackToRoleDefaults && isModelRole(role)
+			: isModelRole(role)
 				? resolveDefaultInheritedPatterns(role, configuredDefault, roleDefaults, settings, visited)
 				: roleDefaults;
-	if (sourcePatterns.length === 0) {
-		sourcePatterns.push(...roleDefaults);
+	if (resolved.length === 0) {
+		resolved.push(...roleDefaults);
 	}
-	if (sourcePatterns.length === 0) {
+	if (resolved.length === 0) {
 		return undefined;
 	}
-
-	// A configured role value may itself be an alias, or a list of them, so each
-	// pattern is expanded once more against a copy of this chain. Resolution that
-	// cycles back onto a visited role collapses to the built-in chain (or to
-	// nothing when defaults are disabled) — an unresolved alias never leaks out.
-	const resolved = sourcePatterns.flatMap(pattern => {
-		const terminalPatterns = resolveConfiguredRolePattern(
-			pattern,
-			settings,
-			new Set(visited),
-			fallbackToRoleDefaults,
-		);
-		return terminalPatterns ?? [];
-	});
-	if (resolved.length === 0) return undefined;
 
 	return thinkingLevel ? resolved.map(pattern => `${pattern}:${thinkingLevel}`) : resolved;
 }
@@ -1281,16 +1226,10 @@ export function expandRoleAlias(value: string, settings?: ModelRoleLookup): stri
 export function resolveConfiguredModelPatterns(
 	value: string | string[] | undefined,
 	settings?: ModelRoleLookup,
-	options?: { fallbackToRoleDefaults?: boolean },
 ): string[] {
 	const patterns = normalizeModelPatternList(value);
 	return patterns.flatMap(pattern => {
-		const resolved = resolveConfiguredRolePattern(
-			pattern,
-			settings,
-			new Set(),
-			options?.fallbackToRoleDefaults ?? true,
-		);
+		const resolved = resolveConfiguredRolePattern(pattern, settings);
 		return resolved ?? [];
 	});
 }

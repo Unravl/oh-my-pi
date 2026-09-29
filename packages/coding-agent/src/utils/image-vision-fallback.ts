@@ -1,17 +1,15 @@
 /**
- * Vision-role description of attached images. When `images.describeMode` is
- * `auto` (text-only active model) or `always`, this:
+ * Vision fallback for text-only models. When a user attaches an image to a model
+ * that cannot accept image input, this:
  *  1. saves each image under the session `local://` root (for later analysis), and
  *  2. asks a vision-capable model to describe it and injects that description as
- *     a text block:
+ *     a text block in place of the image:
  *
  *     <image path="local://image-<hash>.png">
  *     <description>
  *     </image>
  *
- * Without this the provider layer drops the image entirely for text-only models
- * (NON_VISION_IMAGE_PLACEHOLDER). A vision-capable active model still receives
- * the pixels; the description is a hidden companion, not a replacement.
+ * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
  */
 import * as path from "node:path";
 import {
@@ -46,7 +44,7 @@ const DESCRIPTION_UNAVAILABLE_NOTE =
 export type VisionFallbackRegistry = Pick<ModelRegistry, "getAvailable" | "getApiKey" | "resolver">;
 
 export interface DescribeAttachedImagesDeps {
-	/** Active model the prompt is destined for. */
+	/** Active (text-only) model the prompt is destined for. */
 	activeModel: Model<Api>;
 	modelRegistry: VisionFallbackRegistry;
 	settings: Settings;
@@ -100,12 +98,10 @@ function formatImageBlock(localUrl: string, description: string): string {
 }
 
 /**
- * Resolve a vision-capable model for an attach-time description oneshot.
- *
- * `images.describeMode: always` uses only `@vision` so a vision-capable chat
- * model cannot silently stand in for an unassigned vision role.
- * `auto` keeps the inspect_image fallback chain (`@vision` → `@default` →
- * active → first image-capable).
+ * Resolve a vision-capable model, mirroring image-question priority
+ * (`@vision` → `@default` → active → first image-capable available), but
+ * never returning a text-only model.
+ * FORK(image-describe): exported for the attach-time describe gate (session-provider-boundary.fork.ts).
  */
 export function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
 	const available = deps.modelRegistry.getAvailable();
@@ -117,9 +113,9 @@ export function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api>
 		const model = resolveModelFromString(expanded, available, preferences);
 		return model && sendsImageInputOnWire(model) ? model : undefined;
 	};
-	if (cfgImagesDescribeMode.get(deps.settings) === "always") {
-		return resolvePattern("@vision");
-	}
+	// FORK(image-describe): `images.describeMode: always` uses only `@vision`, so a vision-capable chat
+	// model cannot silently stand in for an unassigned vision role.
+	if (cfgImagesDescribeMode.get(deps.settings) === "always") return resolvePattern("@vision");
 	return (
 		resolvePattern("@vision") ??
 		resolvePattern("@default") ??

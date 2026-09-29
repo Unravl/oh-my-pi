@@ -16,6 +16,20 @@ provider "openai-codex" {
 			limits
 			supports-tools #false
 		}
+		// FORK(gpt-6-seeds): GPT-6 subscription SKUs so an unauthenticated regen still bundles
+		// them; live Codex rows win dedup. Floor rule: `openai-codex.fork.kdl`.
+		model "gpt-6-sol" name="GPT-6 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.4 cache-write=5
+			limits context=1000000 max-tokens=128000
+		}
+		model "gpt-6-luna" name="GPT-6 Luna" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.2 output=1.2 cache-read=0.02 cache-write=0.25
+			limits context=1000000 max-tokens=128000
+		}
 	}
 
 	models "gpt-image-1" {

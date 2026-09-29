@@ -43,7 +43,6 @@ import {
 	bottomBorder,
 	divider,
 	dividerSplit,
-	dividerSplitOpen,
 	row,
 	splitBodyWidth,
 	splitRow,
@@ -51,6 +50,7 @@ import {
 	topBorderSplit,
 } from "../chrome/overlay-box";
 import { joinPlanSections, parsePlanSections, sectionDeletionSpan } from "./plan-toc";
+import { fitPlanReviewHeader, renderPlanReviewHeader, renderPlanReviewSplitHeader } from "./plan-review-overlay.fork";
 import { padToWidth } from "../render/utils";
 import { renderSegmentTrack } from "../chrome/segment-track";
 
@@ -165,14 +165,6 @@ export interface PlanReviewOverlayOptions {
 	externalEditorLabel?: string;
 	/** Serializable annotations restored into this overlay instance. */
 	annotationState?: PlanReviewAnnotationState;
-	/** Pre-sanitized, width-bounded rows rendered full-width above the plan body. */
-	header?: readonly string[];
-	/**
-	 * Rows to fall back to when `header` does not fit the terminal's header budget. Defaults to
-	 * `header`'s first row, which by convention is its headline; supply this explicitly when the
-	 * collapsed form is not simply a prefix.
-	 */
-	headerCollapsed?: readonly string[];
 }
 
 /** Default trailing footer hint when the caller supplies none. */
@@ -197,8 +189,7 @@ export class PlanReviewOverlay implements Component {
 	#helpSuffix: string;
 	#externalEditorLabel: string | undefined;
 	#promptTitle: string | undefined;
-	#header: readonly string[];
-	#headerCollapsed: readonly string[];
+	#forkHeaderOptions: PlanReviewOverlayOptions; // FORK(council): full-width header rows above the plan body
 	#selectedIndex: number;
 	#slider: HookSelectorSlider | undefined;
 	#sliderIndex: number;
@@ -254,8 +245,7 @@ export class PlanReviewOverlay implements Component {
 		this.#helpSuffix = options.helpText ?? DEFAULT_HELP_SUFFIX;
 		this.#externalEditorLabel = options.externalEditorLabel;
 		this.#promptTitle = options.promptTitle;
-		this.#header = options.header ?? [];
-		this.#headerCollapsed = options.headerCollapsed ?? this.#header.slice(0, 1);
+		this.#forkHeaderOptions = options; // FORK(council)
 		this.#selectedIndex = this.#coerceIndex(options.initialIndex ?? 0);
 		if (options.slider && options.slider.segments.length > 0) {
 			this.#slider = options.slider;
@@ -1361,15 +1351,16 @@ export class PlanReviewOverlay implements Component {
 
 		// Chrome rows: top border, two dividers, bottom border, plus the
 		// prompt/slider/option/footer rows between them.
-		// The header costs its rows and a closing rule. Keep the plan body at its normal minimum;
-		// while the annotation chooser is open, it may yield its rows to the chooser/header.
-		const minBodyRows = this.#annotationChooser ? 0 : MIN_BODY_ROWS;
-		const chrome = baseChrome + footerLines.length;
-		const headerRows =
-			[this.#header, this.#headerCollapsed].find(
-				candidate => candidate.length > 0 && termHeight - (chrome + candidate.length + 1) >= minBodyRows,
-			) ?? [];
-		const regionRows = Math.max(minBodyRows, termHeight - chrome - (headerRows.length > 0 ? headerRows.length + 1 : 0));
+		// FORK(council): the header's rows and closing rule come out of the body region.
+		const forkHeader = fitPlanReviewHeader(
+			this.#forkHeaderOptions,
+			termHeight - baseChrome - footerLines.length,
+			this.#annotationChooser ? 0 : MIN_BODY_ROWS,
+		);
+		const chrome = baseChrome + footerLines.length + forkHeader.chromeRows;
+		const regionRows = this.#annotationChooser
+			? Math.max(0, termHeight - chrome)
+			: Math.max(MIN_BODY_ROWS, termHeight - chrome);
 
 		const bodyLines = this.#buildBody(bodyContentWidth);
 		this.#layoutBody(bodyLines, regionRows);
@@ -1388,15 +1379,10 @@ export class PlanReviewOverlay implements Component {
 		const out: string[] = [];
 		if (sidebarShown) {
 			const { lines: sidebar, posForRow } = this.#renderSidebarLines(regionRows, sidebarWidth);
-			// The header spans the full width, so with one present the columns are
-			// opened by its closing rule rather than by the top border.
-			if (headerRows.length > 0) {
-				out.push(topBorder(width, OVERLAY_TITLE));
-				for (const line of headerRows) out.push(row(line, width));
-				out.push(dividerSplitOpen(width, sidebarWidth));
-			} else {
-				out.push(topBorderSplit(width, OVERLAY_TITLE, sidebarWidth));
-			}
+			// FORK(council): a full-width header opens the split columns below itself.
+			if (forkHeader.rows.length > 0)
+				out.push(...renderPlanReviewSplitHeader(forkHeader.rows, width, OVERLAY_TITLE, sidebarWidth));
+			else out.push(topBorderSplit(width, OVERLAY_TITLE, sidebarWidth));
 			for (let i = 0; i < regionRows; i++) {
 				const pos = posForRow[i];
 				if (pos !== undefined) this.#tocClickRows.set(out.length, pos);
@@ -1406,10 +1392,7 @@ export class PlanReviewOverlay implements Component {
 			out.push(dividerSplit(width, sidebarWidth));
 		} else {
 			out.push(topBorder(width, OVERLAY_TITLE));
-			if (headerRows.length > 0) {
-				for (const line of headerRows) out.push(row(line, width));
-				out.push(divider(width));
-			}
+			out.push(...renderPlanReviewHeader(forkHeader.rows, width)); // FORK(council)
 			for (const line of body) {
 				this.#bodyClickRows.add(out.length);
 				out.push(row(line, width));

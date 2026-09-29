@@ -60,6 +60,7 @@ import {
 	hasBillableCost,
 	linkOpenAIPromotionTargets,
 } from "./generated-policies";
+import { applyCodexTransportDefaults } from "./generate-models.fork";
 
 const packageRoot = path.join(import.meta.dir, "..");
 
@@ -602,7 +603,6 @@ async function generateModels() {
 	for (const entry of seededProviders("upstream")) {
 		allModels.push(...bundledSeedRows(entry, allModels, authoritativeCatalogProviders));
 	}
-
 	// Seed Fireworks "Fast" serving-path variants (`<id>-fast`). Fast routers are
 	// not enumerated by the serverless control-plane list, so discovery never
 	// surfaces them; the seed projects each base entry into a fast variant.
@@ -674,6 +674,7 @@ async function generateModels() {
 	allModels = applyPremiumMultiplierOverrides(allModels);
 	allModels = applyXaiCatalogPricing(allModels);
 	allModels = applyCodexPricingFallback(allModels);
+	allModels = applyCodexTransportDefaults(allModels); // FORK(gpt-6-seeds)
 	allModels = applyAntigravityPricingFallback(allModels);
 	allModels = applyKimiMaxTokensCap(allModels);
 	allModels = applyFireworksDeepSeekReasoningShape(allModels);

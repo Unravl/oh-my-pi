@@ -42,6 +42,8 @@ Reviewers run the `council-consultant` agent on the same five-tool read-only sla
 
 A reviewer that fails does not fail the consult: its failure is reported in its own section and as a warning, and the remaining answers are returned. A consult where **no** reviewer answered throws, naming every transcript.
 
+Consult preflight emits warnings of its own: it flags roster entries that resolved to the **same model** (duplicate-model reviewers correlate by construction) and reviewers whose model collides with another **role**'s (a reviewer sharing the planner's or adjudicator's model). Both are advisory — they surface in the result's warnings block and do not refuse the consult.
+
 ## `plan`
 Runs the ordinary coordinator with `origin: "agent"`, waits for `completion`, and returns `finalPlan()` — the adjudicated plan read back from the durable `round<N>.md` artifact with its metadata frame stripped. Because it is the ordinary coordinator, the run is durable, checkpointed, resumable, cancellable with `Esc`, drives the operator's Council pane, and emits the same lifecycle cards and stats table as `/council`.
 

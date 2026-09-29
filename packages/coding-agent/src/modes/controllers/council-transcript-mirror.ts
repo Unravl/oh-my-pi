@@ -1,7 +1,8 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Component, TUI } from "@oh-my-pi/pi-tui";
+
 import { logger } from "@oh-my-pi/pi-utils";
-import { councilRoleLabel } from "../../config/model-roles";
+import { councilRoleLabel } from "../../config/model-roles.fork";
 import type { CouncilCoordinatorSnapshot, CouncilSoloChild } from "../../council/coordinator";
 import { cfgTerminalShowImages } from "../settings";
 import { cfgCouncilMirrorTranscript } from "../../council/settings";
@@ -17,7 +18,10 @@ import {
 	type AssistantMessageHost,
 	createAssistantMessageComponent,
 } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
-import { assistantHasVisibleContent, splitAssistantMessageToolTimeline } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
+import {
+	assistantHasVisibleContent,
+	splitAssistantMessageToolTimeline,
+} from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 
 type MirroredAssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 

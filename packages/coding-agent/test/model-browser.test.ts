@@ -347,28 +347,6 @@ describe("ModelBrowser perf display", () => {
 	});
 });
 
-describe("ModelBrowser role chips", () => {
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	test("a council roster slot is chipped as its reviewer name, a plain custom role as its id", () => {
-		const model = makeModel("test", "model-a");
-		const settings = Settings.isolated({
-			modelRoles: { council2: "test/model-a", ds: "test/model-a" },
-		});
-		const browser = new ModelBrowser(settings);
-		browser.setItems(buildBrowserItems([model]));
-		browser.setRoles(resolveRoleAssignments(settings, [model], []));
-
-		const lines = browser.render(120).map(line => Bun.stripANSI(line));
-		const chipLine = lines[lines.length - 1] ?? "";
-		expect(chipLine).toContain("reviewer 2");
-		expect(chipLine).not.toContain("council2");
-		expect(chipLine).toContain("ds");
-	});
-});
-
 describe("ModelBrowser native model metadata", () => {
 	beforeAll(async () => {
 		await initTheme(false);

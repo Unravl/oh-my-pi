@@ -1027,6 +1027,7 @@ export class CollabHost {
 					displayName: ref.displayName,
 					kind: ref.kind,
 					parentId: ref.parentId,
+					// FORK(council): inspect-only (transcript-only) agents.
 					inspectOnly: ref.inspectOnly,
 					status: ref.status,
 					hasSessionFile: !!ref.sessionFile,
@@ -1049,10 +1050,14 @@ export class CollabHost {
 			this.#rejectReadOnly("agent control", fromPeer);
 			return;
 		}
-		// Reject transcript-only capabilities on the authoritative host even if a
-		// stale or malicious guest fabricates a control command.
-		const controlledRef = AgentRegistry.global().get(agentId);
-		if (controlledRef?.kind === "advisor" || controlledRef?.inspectOnly) {
+		// Advisor refs are excluded from snapshots, but reject control by id defensively:
+		// a stale/malicious client must never chat/kill/revive a read-only advisor transcript.
+		if (AgentRegistry.global().get(agentId)?.kind === "advisor") {
+			this.#send({ t: "error", message: `agent ${agentId}: advisor transcripts are read-only` }, fromPeer);
+			return;
+		}
+		// FORK(council): inspect-only transcripts are rejected the same way, even for fabricated commands.
+		if (AgentRegistry.global().get(agentId)?.inspectOnly) {
 			this.#send({ t: "error", message: `agent ${agentId}: transcript is inspect-only` }, fromPeer);
 			return;
 		}

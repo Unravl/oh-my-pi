@@ -7,7 +7,6 @@ import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { Settings } from "../config/settings";
-import type { CouncilSummaryDelivery } from "../council/coordinator";
 import type {
 	AutocompleteProviderFactory,
 	ExtensionCustomOptions,
@@ -36,7 +35,6 @@ import type { EventBus } from "../utils/event-bus";
 import type { TokenRateMeter } from "../utils/token-rate";
 import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import type { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
-import type { CouncilPaneComponent } from "./components/council-pane";
 import type { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import type { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
 import type { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
@@ -52,6 +50,9 @@ import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/sta
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+// FORK(council)
+import type { CouncilPaneComponent } from "./components/council-pane";
+import type { CouncilController } from "./controllers/council-controller";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -111,7 +112,9 @@ export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
 	chatContainer: TranscriptContainer;
-	councilPane: CouncilPaneComponent;
+	// FORK(council): Council pane and controller (interactive-mode.fork.ts); absent outside the TUI.
+	councilPane?: CouncilPaneComponent;
+	readonly councilController?: CouncilController;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;
 	/** Whether the status/working row rendered lines in the latest frame; the band composer's editor top gap collapses only then. */
@@ -307,11 +310,6 @@ export interface InteractiveModeContext {
 	/** Mount command output deferred by {@link presentCommandOutput}. */
 	flushPendingCommandOutput(): void;
 	/**
-	 * Paint a council summary card the coordinator delivered outside any render path: a live-only
-	 * mount while Main streams, or a transcript rebuild after the idle append.
-	 */
-	presentCouncilSummaryDelivery(delivery: CouncilSummaryDelivery): void;
-	/**
 	 * Dispose every live block in the transcript (stopping timers/subscriptions)
 	 * and clear it. Used before a full rebuild so animated/streaming blocks do not
 	 * leak.
@@ -476,6 +474,7 @@ export interface InteractiveModeContext {
 	showAgentsDashboard(): void;
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
+	// FORK(council): `section: "council"` opens the model hub on the council roster.
 	showModelSelector(options?: { temporaryOnly?: boolean; section?: "council" }): void;
 	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
@@ -509,11 +508,6 @@ export interface InteractiveModeContext {
 	handleQueueCommand(message: string): Promise<void>;
 	handleBtwCommand(question: string): Promise<void>;
 	handleTanCommand(work: string): Promise<void>;
-	hasActiveCouncil(): boolean;
-	isCouncilAdjudicating(): boolean;
-	cancelCouncilRun(): boolean;
-	setCouncilPaneExpanded(expanded: boolean): void;
-	toggleCouncilPaneExpansion(): boolean;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
 	handleBtwBranchKey(): Promise<boolean>;
@@ -557,12 +551,7 @@ export interface InteractiveModeContext {
 	cancelGoalContinuation(): void;
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
-	handlePlanApproval(details: PlanApprovalDetails, options?: { header?: readonly string[] }): Promise<void>;
-	/**
-	 * Idempotently enter plan mode for the Council plan-approval handoff, or report the precise reason
-	 * it cannot (goal mode, vibe mode, or `plan.enabled` off). Never toggles plan mode off.
-	 */
-	ensureCouncilPlanMode(): Promise<{ ok: true } | { ok: false; reason: string }>;
+	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
 	openPlanReview(): Promise<void>;
 
 	// Hook UI methods

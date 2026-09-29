@@ -261,6 +261,7 @@ import {
 } from "./tools";
 import { createBrowserPrelude } from "./tools/browser";
 import { isMCPToolName, normalizeToolNames } from "./tools/builtin-names";
+import * as sdkFork from "./sdk.fork";
 import { createComputerPrelude } from "./tools/computer";
 import { ToolContextStore } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
@@ -538,11 +539,6 @@ export interface CreateAgentSessionOptions {
 	modelPatternFallbackRole?: string;
 	/** Validated default retry chain to install when a deferred singleton pattern resolves. */
 	modelPatternDefaultFallbackChain?: string[];
-	/**
-	 * Keep the selected model fixed for the session; suppress deferred auth substitution,
-	 * retry-chain routing, usage-aware fallback, and intrinsic provider fallback.
-	 */
-	pinModel?: boolean;
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
@@ -727,8 +723,6 @@ export interface CreateAgentSessionOptions {
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
 	agentDisplayName?: string;
-	/** Transcript-only capability: callers may inspect this agent but cannot contact or control it. */
-	inspectOnly?: boolean;
 	/**
 	 * Agent definition name used to evaluate rule `agents` scoping. Defaults to
 	 * "main" for a top-level session / "sub" for a subagent.
@@ -815,16 +809,6 @@ export interface CreateAgentSessionOptions {
 	autoApprove?: boolean;
 }
 
-/** Final resolution details for a model selector deferred until extension discovery. */
-export interface DeferredModelResolution {
-	/** Concrete selector chosen after extension providers and auth fallback resolve. */
-	resolvedSelector: string;
-	/** Concrete model selected for the session. */
-	resolvedModel: Model;
-	/** Whether credential probing substituted the authenticated fallback selector. */
-	authFallbackUsed: boolean;
-}
-
 /** Result from createAgentSession */
 export interface CreateAgentSessionResult {
 	/** The created session */
@@ -843,8 +827,6 @@ export interface CreateAgentSessionResult {
 	startBackgroundModelDiscovery?: () => Promise<void>;
 	/** Shared event bus for tool/extension communication */
 	eventBus: EventBus;
-	/** Final metadata when {@link CreateAgentSessionOptions.modelPattern} was resolved after extension discovery. */
-	deferredModelResolution?: DeferredModelResolution;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	subagentEventBus?: EventBus;
 }
@@ -880,7 +862,7 @@ export type { MCPManager, MCPServerConfig, MCPServerConnection, MCPToolsLoadResu
 // embedding several concurrent top-level sessions in one process (the default
 // global registry admits only one "Main" per process generation).
 export { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "./registry/agent-registry";
-export { getSessionSpawnSemaphore, withSessionSpawnPermit } from "./task";
+export { getSessionSpawnSemaphore, withSessionSpawnPermit } from "./task/index.fork";
 export type { Tool } from "./tools";
 export { buildDirectoryTree, buildWorkspaceTree, type DirectoryTree, type WorkspaceTree } from "./workspace-tree";
 
@@ -1514,6 +1496,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
+	// FORK(council): a pinned model never takes an auth or fallback-role substitute (sdk.fork.ts).
+	options = sdkFork.withPinnedModelOptions(options);
 	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
@@ -1783,7 +1767,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
-	let deferredModelResolution: DeferredModelResolution | undefined;
+	let deferredModelResolution: sdkFork.DeferredModelResolution | undefined; // FORK(subagent-badge)
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
 	// host preconnect) can use the restored model; extension-registered
@@ -2178,12 +2162,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			clearPendingInvokers: () => session.clearPendingInvokers(),
 			peekPlanProposalHandler: () => session.peekPlanProposalHandler(),
 			setPlanProposalHandler: handler => session.setPlanProposalHandler(handler),
-			peekCouncilHandler: () => session.peekCouncilHandler(),
-			setCouncilHandler: handler => session.setCouncilHandler(handler),
-			// Built lazily: `session` is assigned after this literal, and the council must never be
-			// reachable from a half-constructed session.
-			getCouncilHost: () =>
-				session && modelRegistry ? { session, toolSession, sessionManager, settings, modelRegistry } : undefined,
+			// FORK(council): council handler + lazy host accessors (sdk.fork.ts).
+			...sdkFork.councilToolSessionHooks(() =>
+				session ? { session, toolSession, sessionManager, settings, modelRegistry } : undefined,
+			),
 			allocateOutputArtifact: async toolType => {
 				try {
 					return await sessionManager.allocateArtifactPath(toolType);
@@ -2504,7 +2486,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		if (!restrictToolNames) {
+		// FORK(subagent-extensions): subagents share the global registry with a live parent that owns
+		// these sources; reconciling here would delete the parent's registrations process-wide.
+		if (!restrictToolNames && !isSubagentSession) {
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
 			for (const sourceId of new Set(activeExtensionSources)) {
@@ -2687,7 +2671,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							pattern,
 							retryFallback: undefined,
 						}));
-						if (options.pinModel || !resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
+						// FORK(council): a pinned model never routes through the retry chain.
+						if (options.pinModel) return primaryPatterns;
+						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
 						}
 						const fallbackContext: RetryFallbackResolutionContext = {
@@ -2751,11 +2737,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
-			for (
-				let patternIndex = 0;
-				patternIndex < expandedModelPatterns.length && (!options.pinModel || patternIndex === 0);
-				patternIndex += 1
-			) {
+			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
+				// FORK(council): a pinned model resolves only its first pattern.
+				if (options.pinModel && patternIndex > 0) break;
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
@@ -2776,6 +2760,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
+				// FORK(council): a pinned model disables usage-aware model fallback.
 				const modelFallbackEnabled = !options.pinModel && cfgRetryModelFallback.get(settings);
 				if (
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
@@ -2847,7 +2832,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					selectedExplicitThinkingLevel = true;
 				}
 				let authFallbackUsed = false;
-				if (!options.pinModel && options.modelPatternAuthFallback) {
+				if (options.modelPatternAuthFallback) {
 					const primaryKey = await modelRegistry.getApiKey(primary.model);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
 						const fallback = parseModelPattern(
@@ -2866,7 +2851,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 					}
 				}
-				if (!options.pinModel && !authFallbackUsed && options.modelPatternFallbackRole) {
+				if (!authFallbackUsed && options.modelPatternFallbackRole) {
 					const primarySelector = formatModelSelectorValue(
 						formatModelStringWithRouting(primary.model),
 						primary.thinkingLevel,
@@ -2915,19 +2900,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
-				initialRetryFallback = options.pinModel
-					? undefined
-					: retryFallback && usageFallbackTriggered
-						? { ...retryFallback, pinned: true }
-						: retryFallback;
-				deferredModelResolution = {
-					resolvedSelector: formatModelSelectorValue(
-						formatModelStringWithRouting(selectedModel),
-						selectedExplicitThinkingLevel ? selectedThinkingLevel : undefined,
-					),
-					resolvedModel: selectedModel,
+				initialRetryFallback =
+					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+				// FORK(council): a pinned model carries no retry-fallback state.
+				if (options.pinModel) initialRetryFallback = undefined;
+				// FORK(subagent-badge): report the resolved selector to the task row.
+				deferredModelResolution = sdkFork.buildDeferredModelResolution(
+					selectedModel,
+					selectedExplicitThinkingLevel ? selectedThinkingLevel : undefined,
 					authFallbackUsed,
-				};
+				);
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -3843,7 +3825,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			displayName: resolvedAgentDisplayName,
 			kind: agentKind,
 			parentId: options.parentAgentId,
-			inspectOnly: options.inspectOnly,
+			inspectOnly: options.inspectOnly, // FORK(council)
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
@@ -4263,17 +4245,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// bridge both run these instances directly, so a raw one would execute a
 		// `bash`/`write` the user configured as `ask` or `deny`. Meta-notice
 		// first, matching the registry's wrap order.
-		//
-		// A restricted session's allowlist is a hard ceiling on this slate: the advisor roster is
-		// user configuration (`advisor.tools` may name `write`/`edit`/`bash`), so without the clamp
-		// an opt-in advisor would smuggle capabilities past the restriction it runs inside. `advise`
-		// is added by the advisor runtime itself and always survives.
-		const advisorToolCeiling = restrictToolNames
-			? new Set(options.toolNames ? normalizeToolNames(options.toolNames) : [])
-			: undefined;
 		const advisorTools: Tool[] = built
 			.filter((tool): tool is Tool => tool != null)
-			.filter(tool => advisorToolCeiling === undefined || advisorToolCeiling.has(tool.name))
+			// FORK(council): a restricted session's allowlist caps the advisor tool slate (sdk.fork.ts).
+			.filter(sdkFork.advisorToolCeiling(restrictToolNames, options.toolNames))
 			.map(tool => new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner) as Tool);
 
 		const advisorWatchdogPrompts = [...watchdogFiles];
@@ -4305,12 +4280,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			initialRetryFallback,
-			modelSwitchPolicy: Object.freeze({ allowAutomaticSwitches: options.pinModel !== true }),
 			prewalk: options.prewalk,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
 			sessionManager,
 			settings,
+			// FORK(council): pinned models forbid automatic switches; the council host needs the ToolSession.
+			modelSwitchPolicy: Object.freeze({ allowAutomaticSwitches: options.pinModel !== true }),
 			toolSession,
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,
@@ -5082,7 +5058,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			modelFallbackMessage,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
-			deferredModelResolution,
+			deferredModelResolution, // FORK(subagent-badge)
 			eventBus,
 			subagentEventBus,
 		};

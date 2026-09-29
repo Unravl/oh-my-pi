@@ -1,0 +1,16 @@
+// Validation target is `/v1/models`, not a probe completion: the route is
+// authenticated but non-billable — 401 "missing or malformed authorization"
+// anonymously and 401 `{"error":{"message":"invalid api key"}}` on a bad key,
+// 200 on a valid one (verified 2026-09-18) — so it rejects a bad paste on every
+// login without spending the account's USDC balance.
+auth "inferhub" {
+	name "InferHub"
+	env "INFERHUB_API_KEY"
+	login "api-key" {
+		auth-url "https://inferhub.dev/dashboard/keys"
+		instructions "Create or copy an API key from the InferHub dashboard under API Keys"
+		prompt "Paste your InferHub API key" placeholder="sk-airo-..."
+		normalize "strip-bearer"
+		validate "models-endpoint" label="InferHub" url="https://api.inferhub.dev/v1/models"
+	}
+}

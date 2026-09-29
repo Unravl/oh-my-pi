@@ -201,51 +201,6 @@ describe("hub jobs task model badges", () => {
 		expect(text).not.toContain(thinkingLevelGlyph(ThinkingLevel.High, uiTheme));
 	});
 
-	it("marks an advised task job with the eye icon and leaves an unadvised one bare", async () => {
-		settings.override("task.showResolvedModelBadge", true);
-		const selector = "anthropic/claude-opus:high";
-		const modelId = "anthropic/claude-opus";
-		const eye = uiTheme.icon.advisor;
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const finish = Promise.withResolvers<string>();
-		const started: Array<Promise<void>> = [];
-		for (const [id, advisor] of [
-			["Advised", true],
-			["Bare", false],
-		] as const) {
-			const reported = Promise.withResolvers<void>();
-			started.push(reported.promise);
-			manager.register(
-				"task",
-				id,
-				async ({ reportProgress }) => {
-					await reportProgress("running", { progress: [{ id, resolvedModel: selector, advisor }] });
-					reported.resolve();
-					return finish.promise;
-				},
-				{ id },
-			);
-		}
-		await Promise.all(started);
-
-		const session = { asyncJobManager: manager } as unknown as ToolSession;
-		const rows = renderJobText({ jobs: snapshotJobs(session, manager.getAllJobs()) }).split("\n");
-
-		const advised = rows.find(row => row.includes("Advised"));
-		const bare = rows.find(row => row.includes("Bare"));
-		expect(advised).toBeDefined();
-		expect(bare).toBeDefined();
-		expect(advised).toContain(eye);
-		expect(advised!.indexOf(modelId)).toBeLessThan(advised!.indexOf(eye));
-		expect(advised!.indexOf(eye)).toBeLessThan(advised!.indexOf("Advised"));
-		expect(bare).toContain(modelId);
-		expect(bare).not.toContain(eye);
-		expect(bare).not.toContain("++");
-
-		finish.resolve("done");
-		await Promise.all(manager.getAllJobs().map(job => manager.getJob(job.id)?.promise));
-	});
-
 	it("hides a task job's resolved model selector when the badge setting is disabled", () => {
 		cfgTaskShowResolvedModelBadge.override(settings, false);
 		const selector = "p/model:high";

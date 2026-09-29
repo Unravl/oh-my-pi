@@ -1,1 +1,1 @@
-`history://<id>`: read-only transcript; bare lists registered agents, not persisted unregistered top-level sessions.
+`history://<id>`: read-only transcript; bare lists registered agents, not persisted unregistered top-level sessions. `history://?status=parked&limit=32` lists a bounded peer roster; omit `status` for live peers.

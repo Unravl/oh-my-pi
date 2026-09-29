@@ -14,20 +14,14 @@ import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
-import type { AgentSession } from "../session/agent-session";
-import type { AgentSessionEvent } from "../session/agent-session-events";
+import { type IrcAwaitTarget, type IrcSendOptions, inspectOnlyReceipt, watchAwaitTarget } from "./bus.fork";
 
 interface IrcWaiter {
 	from?: string;
+	/** FORK(irc): only a send awaiting this peer's next answer sets this marker. */
+	awaitedReplyFrom?: string;
 	resolve: (msg: IrcMessage) => void;
 	cancel: () => void;
-}
-/** An awaited peer ended its turn without sending a reply. */
-export class IrcAwaitTargetStopped extends Error {
-	constructor(target: string) {
-		super(`Awaited peer "${target}" stopped without replying.`);
-		this.name = "IrcAwaitTargetStopped";
-	}
 }
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
@@ -79,10 +73,8 @@ export class IrcBus {
 	 * agent directly: the main agent then already sees the body as its own
 	 * incoming card, so relaying the sibling legs would duplicate it.
 	 */
-	async send(
-		msg: Omit<IrcMessage, "id" | "ts">,
-		opts?: { expectsReply?: boolean; suppressRelay?: boolean },
-	): Promise<IrcDeliveryReceipt> {
+	// FORK(irc): opts may carry `expectsReply` (bus.fork.ts).
+	async send(msg: Omit<IrcMessage, "id" | "ts">, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		const receipt = await this.#deliver(message, opts);
 		if (receipt.outcome !== "failed") {
@@ -106,7 +98,8 @@ export class IrcBus {
 		return ts !== undefined && ts >= sinceTs;
 	}
 
-	async #deliver(message: IrcMessage, opts?: { expectsReply?: boolean; suppressRelay?: boolean }): Promise<IrcDeliveryReceipt> {
+	// FORK(irc): opts may carry `expectsReply` (bus.fork.ts).
+	async #deliver(message: IrcMessage, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		if (!ref) {
 			return {
@@ -122,13 +115,8 @@ export class IrcBus {
 				error: `Agent "${message.to}" was hard-aborted and cannot be messaged or revived. Its transcript remains readable at history://${message.to}.`,
 			};
 		}
-		if (ref.inspectOnly) {
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: `Agent "${message.to}" is inspect-only and cannot be messaged or revived. Its transcript remains readable at history://${message.to}.`,
-			};
-		}
+		// FORK(council): inspect-only agents (council children) are never messageable.
+		if (ref.inspectOnly) return inspectOnlyReceipt(message.to);
 		// Advisor refs are observability-only transcripts, never messageable peers.
 		if (ref.kind === "advisor") {
 			return {
@@ -187,6 +175,7 @@ export class IrcBus {
 		}
 
 		try {
+			// FORK(irc): forward `expectsReply` so the recipient may side-channel reply.
 			const delivery = await session.deliverIrcMessage(message, opts);
 			if (!opts?.suppressRelay) this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
@@ -219,7 +208,8 @@ export class IrcBus {
 		options?: {
 			drainPending?: boolean;
 			liveness?: { registry: AgentRegistry; senderId: string };
-			awaitTarget?: { registry: AgentRegistry; target: string };
+			// FORK(irc): fail the wait when the awaited peer stops without replying.
+			awaitTarget?: IrcAwaitTarget;
 		},
 	): Promise<IrcMessage | null> {
 		if (signal?.aborted) {
@@ -236,7 +226,7 @@ export class IrcBus {
 		let timer: NodeJS.Timeout | undefined;
 		let onAbort: (() => void) | undefined;
 		let unsubscribeLiveness: (() => void) | undefined;
-		let unsubscribeAwaitTarget: (() => void) | undefined;
+		let unsubscribeAwaitTarget: (() => void) | undefined; // FORK(irc)
 
 		const liveness = options?.liveness;
 		const livenessReason = filter.from
@@ -261,11 +251,12 @@ export class IrcBus {
 			clearTimeout(timer);
 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 			unsubscribeLiveness?.();
-			unsubscribeAwaitTarget?.();
+			unsubscribeAwaitTarget?.(); // FORK(irc)
 		};
 
 		const waiter: IrcWaiter = {
 			from: filter.from,
+			awaitedReplyFrom: options?.awaitTarget?.target, // FORK(irc)
 			resolve: msg => settle({ kind: "message", msg }),
 			cancel: () => cleanup(),
 		};
@@ -304,49 +295,17 @@ export class IrcBus {
 				settle({ kind: "abort", error: new Error(livenessReason) });
 			}
 		}
-		const awaitTarget = options?.awaitTarget;
-		if (awaitTarget) {
-			const { registry, target } = awaitTarget;
-			let subscribedSession: AgentSession | null = null;
-			let unsubscribeSession: (() => void) | undefined;
-			let active = true;
-			// The terminal agent_end follows the peer's entire turn; a side-channel
-			// reply may still be in flight, so wait for it before reporting a stop.
-			const onSessionEvent = (event: AgentSessionEvent): void => {
-				if (event.type !== "agent_end" || event.isTerminal === false) return;
-				const session = subscribedSession;
-				if (!session) {
-					settle({ kind: "abort", error: new IrcAwaitTargetStopped(target) });
-					return;
-				}
-				void session.waitForIrcReplies().then(() => {
-					if (!active || registry.get(target)?.session !== session) return;
-					settle({ kind: "abort", error: new IrcAwaitTargetStopped(target) });
-				});
-			};
-			const sync = (): void => {
-				const ref = registry.get(target);
-				if (!ref || ref.status === "aborted") {
-					settle({ kind: "abort", error: new IrcAwaitTargetStopped(target) });
-					return;
-				}
-				const session = ref.session;
-				if (session && session !== subscribedSession) {
-					unsubscribeSession?.();
-					subscribedSession = session;
-					unsubscribeSession = session.subscribe(onSessionEvent);
-				}
-			};
-			const unsubscribeChange = registry.onChange(sync);
-			unsubscribeAwaitTarget = () => {
-				active = false;
-				unsubscribeChange();
-				unsubscribeSession?.();
-			};
-			sync();
+		// FORK(irc): an awaited peer that stops without replying fails the wait (bus.fork.ts).
+		if (options?.awaitTarget) {
+			unsubscribeAwaitTarget = watchAwaitTarget(options.awaitTarget, error => settle({ kind: "abort", error }));
 		}
 
 		return promise;
+	}
+
+	/** FORK(irc): is a sender actively awaiting this peer, rather than a generic wait? */
+	hasAwaitedReply(senderId: string, peerId: string): boolean {
+		return this.#waiters.get(senderId)?.some(waiter => waiter.awaitedReplyFrom === peerId) ?? false;
 	}
 
 	/**

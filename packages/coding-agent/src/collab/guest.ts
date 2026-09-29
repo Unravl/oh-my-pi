@@ -671,6 +671,7 @@ export class CollabGuestLink {
 					id: snap.id,
 					displayName: snap.displayName,
 					kind: snap.kind,
+					// FORK(council): inspect-only (transcript-only) agents.
 					inspectOnly: snap.inspectOnly,
 					parentId: snap.parentId,
 					session: null,
@@ -684,6 +685,7 @@ export class CollabGuestLink {
 				ref.createdAt = snap.createdAt;
 				ref.lastActivity = snap.lastActivity;
 				ref.displayName = snap.displayName;
+				// FORK(council): inspect-only (transcript-only) agents.
 				ref.inspectOnly = snap.inspectOnly || undefined;
 			}
 			this.#agentHasTranscript.set(snap.id, snap.hasSessionFile);

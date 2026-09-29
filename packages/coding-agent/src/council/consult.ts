@@ -1,17 +1,23 @@
 import { logger, prompt } from "@oh-my-pi/pi-utils";
-import { councilRoleLabel } from "../config/model-roles";
+import { councilRoleLabel } from "../config/model-roles.fork";
 import consultTaskTemplate from "../prompts/council/consult-task.md" with { type: "text" };
-import { withSessionSpawnPermit } from "../task";
+import { withSessionSpawnPermit } from "../task/index.fork";
 import {
 	reserveStructuredSubagentId,
 	runStructuredSubagent,
 	type StructuredSubagentResult,
 } from "../task/structured-subagent";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
-import { type CouncilConsultPlan, type CouncilPreflightHost, preflightCouncilConsult } from "./preflight";
+import {
+	type CouncilConsultPlan,
+	type CouncilPreflightHost,
+	councilChildMatchesPinnedModel,
+	preflightCouncilConsult,
+} from "./preflight";
 import { COUNCIL_CONSULT_ANSWER_CHAR_LIMIT, validateCouncilConsultAnswer } from "./schema";
 import type { CouncilUsage } from "./state";
-import { councilChildUsage, zeroCouncilUsage } from "./stats";
+import { addUsage, councilChildUsage, zeroCouncilUsage } from "./stats";
+import { sanitizeCouncilFailureText } from "./text";
 
 /** One reviewer's settled consult, successful or not. Ordered by roster position, never by finish time. */
 export interface CouncilConsultReply {
@@ -127,17 +133,23 @@ export async function runCouncilConsult(
 			const usage = councilChildUsage(result);
 			const child = result.result;
 			// A pinned council child that drifted models is a failed reviewer, never a substituted one:
-			// the caller pays for the roster it configured or hears that it did not run.
-			if (child.authFallbackUsed) {
-				return { ...base, failure: "used an authentication fallback instead of its pinned model", usage };
-			}
-			if (child.resolvedModel && child.resolvedModel !== model && !child.resolvedModel.startsWith(`${model}:`)) {
-				return { ...base, failure: `resolved to ${child.resolvedModel} instead of its pinned ${model}`, usage };
+			// the caller pays for the roster it configured or hears that it did not run. The predicate
+			// is the same one dispatch uses, so a consult cannot accept a child the coordinator would
+			// refuse — including one that never reported its model or landed on a retry-fallback.
+			if (!councilChildMatchesPinnedModel(child, model)) {
+				const what = child.authFallbackUsed
+					? "an authentication fallback"
+					: child.resolvedModelIsFallback
+						? "a retry fallback"
+						: (child.resolvedModel ?? "an unknown model");
+				return { ...base, failure: `resolved to ${what} instead of its pinned ${model}`, usage };
 			}
 			if (child.exitCode !== 0 || child.error || child.aborted) {
 				return {
 					...base,
-					failure: child.abortReason ?? child.error ?? (child.stderr || "reviewer failed"),
+					failure: sanitizeCouncilFailureText(
+						child.abortReason ?? child.error ?? (child.stderr || "reviewer failed"),
+					),
 					usage,
 				};
 			}
@@ -156,14 +168,12 @@ export async function runCouncilConsult(
 
 	const replies: CouncilConsultReply[] = settled;
 	const usage = zeroCouncilUsage();
-	for (const reply of replies) {
-		usage.requests += reply.usage.requests;
-		usage.tokens += reply.usage.tokens;
-		usage.cost += reply.usage.cost;
-	}
+	for (const reply of replies) addUsage(usage, reply.usage);
 	const warnings = [
 		...plan.warnings,
-		...replies.filter(reply => reply.failure).map(reply => `${reply.label} (${reply.model}): ${reply.failure}`),
+		...replies
+			.filter(reply => reply.failure)
+			.map(reply => `${reply.label} (${reply.model}): ${sanitizeCouncilFailureText(reply.failure ?? "")}`),
 	];
 	if (replies.every(reply => reply.answer === undefined)) {
 		throw new Error(

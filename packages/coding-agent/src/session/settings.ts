@@ -174,13 +174,14 @@ export const cfgCodeModeInputs = combine({
 	editMode: cfgEditMode,
 });
 
-/** Legacy boolean is read only by settings migration into images.describeMode. */
+// FORK(image-describe): legacy boolean is read only by settings migration into images.describeMode.
 export const cfgImagesDescribeForTextModels = register({
 	id: "images.describeForTextModels",
 	type: "boolean",
 	default: true,
 });
 
+// FORK(image-describe): auto/always/off supersedes the boolean and owns its settings UI.
 export const cfgImagesDescribeMode = register({
 	id: "images.describeMode",
 	type: "enum",

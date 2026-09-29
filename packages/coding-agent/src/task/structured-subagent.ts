@@ -8,7 +8,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
-import type { Rule } from "../capability/rule";
 import { resolveAgentModelSelection, resolveConfiguredModelPatterns } from "../config/model-resolver";
 import {
 	type CompactionThresholdPair,
@@ -16,7 +15,6 @@ import {
 } from "../config/compaction-threshold";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { Skill } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -26,7 +24,7 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { TaskEffort } from "@oh-my-pi/pi-tui/thinking";
-import type { ContextFileEntry, ToolSession } from "../tools";
+import type { ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -45,6 +43,7 @@ import {
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { resolveSpawnPolicy } from "./spawn-policy";
+import { applyForkExecutorOptions, withForkPolicy } from "./structured-subagent.fork";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
 import type {
 	AgentProgress,
@@ -96,44 +95,16 @@ export interface StructuredSubagentIdentity {
 	id?: string;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
-	/** Capability flag for transcript-only children that must never be contacted or controlled. */
-	inspectOnly?: boolean;
 }
 
 /** One normalized child invocation. */
 export interface StructuredSubagentRequest {
 	session: ToolSession;
-	/**
-	 * Child execution root. Agent/capability discovery intentionally remains bound to the parent session snapshot/cwd.
-	 */
-	cwd?: string;
 	invocationKind: "task" | "eval";
 	assignment: string;
 	context?: string;
 	agent?: string;
 	model?: string | string[];
-	/** Replace the selected agent's tools for this invocation. Presence also disables spawning and prewalk. */
-	tools?: readonly string[];
-	/** Suppress every tool source except the explicit host tool list and required yield tool. */
-	restrictToolNames?: boolean;
-	/**
-	 * Opt a restricted child into a live advisor. Ignored when `restrictToolNames` is unset: an
-	 * unrestricted child already follows the ambient `advisor.*` settings. The advisor's tools are
-	 * clamped to this child's own allowlist, so re-enabling it never widens the capability surface.
-	 */
-	advisor?: boolean;
-	/** Pass inherited AGENTS.md entries instead of the default filtered context. */
-	inheritContextFiles?: boolean;
-	/** Context entries appended to this child's snapshot without mutating the parent session. */
-	additionalContextFiles?: readonly ContextFileEntry[];
-	/** Override the parent-discovered skill snapshot; an explicit empty list suppresses inheritance. */
-	skills?: readonly Skill[];
-	/** Override the parent-discovered rule snapshot; an explicit empty list suppresses inheritance. */
-	rules?: readonly Rule[];
-	/** Override the selected agent's autoload skill names; an explicit empty list suppresses autoloading. */
-	autoloadSkills?: readonly string[];
-	/** Keep the requested model fixed: no auth, prewalk, or retry-chain substitution. */
-	pinModel?: boolean;
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
 	schemaMode?: StructuredSubagentSchemaMode;
@@ -199,7 +170,6 @@ export interface EffectiveSubagentPolicy {
 	applyChanges: boolean;
 	enableLsp: boolean;
 	enableIrc: boolean;
-	restrictToolNames: boolean;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -224,13 +194,6 @@ export class StructuredSubagentError extends Error {
 }
 
 const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search"] as const;
-const PLAN_MODE_TOOL_LOOKUP: Readonly<Record<string, true>> = {
-	read: true,
-	grep: true,
-	glob: true,
-	web_search: true,
-	ast_grep: true,
-};
 
 function renderSubagentPrompt(assignment: string): string {
 	return prompt.render(subagentUserPromptTemplate, { assignment: assignment.trim() });
@@ -261,24 +224,12 @@ function resolveSchema(request: StructuredSubagentRequest, agent: AgentDefinitio
 	return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
 }
 
-function createPlanModeAgent(agent: AgentDefinition, intersectExistingTools: boolean): AgentDefinition {
-	const tools = intersectExistingTools
-		? (agent.tools ?? []).filter(tool => PLAN_MODE_TOOL_LOOKUP[tool] === true)
-		: [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => tool === "ast_grep")];
+function createPlanModeAgent(agent: AgentDefinition): AgentDefinition {
+	const tools = [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => tool === "ast_grep")];
 	return {
 		...agent,
 		systemPrompt: `${planModeSubagentPrompt}\n\n${agent.systemPrompt}`,
 		tools,
-		spawns: undefined,
-		prewalk: undefined,
-	};
-}
-
-function applyRequestedTools(agent: AgentDefinition, tools: readonly string[] | undefined): AgentDefinition {
-	if (tools === undefined) return agent;
-	return {
-		...agent,
-		tools: [...tools],
 		spawns: undefined,
 		prewalk: undefined,
 	};
@@ -359,10 +310,7 @@ export async function resolveEffectiveSubagentPolicy(
 		);
 	}
 
-	const requestedAgent = applyRequestedTools(agent, request.tools);
-	const effectiveAgent = planMode ? createPlanModeAgent(requestedAgent, request.tools !== undefined) : requestedAgent;
-	const restrictToolNames =
-		planMode || request.restrictToolNames === true || request.session.restrictToolNames === true;
+	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
 	const schema = resolveSchema(request, effectiveAgent);
 	if (schema.source === "caller" || (schema.source !== "none" && schema.mode === "strict")) {
 		const { error } = buildOutputValidator(schema.schema);
@@ -406,7 +354,8 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
-	return {
+	// FORK(council): overlay request tool lists and the restricted-tool boundary.
+	return withForkPolicy(request, {
 		discovery,
 		agentName,
 		agent,
@@ -419,7 +368,6 @@ export async function resolveEffectiveSubagentPolicy(
 		schema,
 		planMode,
 		isIsolated,
-		restrictToolNames,
 		mergeMode: request.isolation?.merge ?? cfgTaskIsolationMerge.get(request.session.settings),
 		applyChanges:
 			request.isolation?.apply ??
@@ -428,11 +376,11 @@ export async function resolveEffectiveSubagentPolicy(
 			!planMode &&
 			(request.enableLsp ?? ((request.session.enableLsp ?? true) && cfgTaskEnableLsp.get(request.session.settings))),
 		enableIrc:
-			!restrictToolNames &&
+			!planMode &&
 			(request.enableIrc ??
 				(request.session.enableIrc !== false &&
 					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
-	};
+	});
 }
 
 /**
@@ -507,25 +455,12 @@ async function leaseArtifacts(
 	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
 }
 
-function resolveInheritedCapabilities(request: StructuredSubagentRequest, agent: AgentDefinition) {
-	const skills = [...(request.skills ?? request.session.skills ?? [])];
-	const autoloadSkillNames = request.autoloadSkills ?? agent.autoloadSkills ?? [];
-	const autoloadSkills = autoloadSkillNames
-		.map(name => skills.find(skill => skill.name === name))
-		.filter(skill => skill !== undefined);
-	const rules = request.rules === undefined ? request.session.rules : [...request.rules];
-	return { skills, autoloadSkills, rules };
-}
-
-function resolveContextFiles(request: StructuredSubagentRequest): ContextFileEntry[] | undefined {
-	const inherited = request.inheritContextFiles
-		? request.session.contextFiles
-		: request.session.contextFiles?.filter(file => path.basename(file.path).toLowerCase() !== "agents.md");
-	if (request.additionalContextFiles === undefined) return inherited;
-	const byPath = new Map<string, ContextFileEntry>();
-	for (const entry of inherited ?? []) byPath.set(entry.path, entry);
-	for (const entry of request.additionalContextFiles) byPath.set(entry.path, entry);
-	return [...byPath.values()];
+function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
+	const skills = [...(session.skills ?? [])];
+	const autoloadSkills = agent.autoloadSkills?.length
+		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
+		: [];
+	return { skills, autoloadSkills };
 }
 
 function buildExecutorOptions(
@@ -535,17 +470,12 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
-	const { skills, autoloadSkills, rules } = resolveInheritedCapabilities(request, policy.agent);
+	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const cwd = request.cwd ?? session.cwd;
-	const workspaceTree =
-		session.workspaceTree && path.resolve(session.workspaceTree.rootPath) === path.resolve(cwd)
-			? session.workspaceTree
-			: undefined;
-	const restrictToolNames = policy.restrictToolNames;
+	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
-		cwd,
+		cwd: session.cwd,
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
@@ -572,8 +502,6 @@ function buildExecutorOptions(
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
 		effort: request.effort,
-		pinModel: request.pinModel,
-		suppressPrewalk: request.tools !== undefined,
 		...(policy.schema.source === "none"
 			? {}
 			: {
@@ -589,9 +517,7 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
-		advisor: request.advisor,
 		keepAlive: request.keepAlive,
-		inspectOnly: request.identity?.inspectOnly,
 		signal: request.signal,
 		eventBus: session.eventBus,
 		subagentEventBus: session.subagentEventBus,
@@ -603,12 +529,12 @@ function buildExecutorOptions(
 		enableMCP,
 		customTools: request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,
-		contextFiles: resolveContextFiles(request),
+		contextFiles: session.contextFiles?.filter(file => path.basename(file.path).toLowerCase() !== "agents.md"),
 		skills,
 		autoloadSkills,
-		workspaceTree,
+		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
-		rules,
+		rules: session.rules,
 		// Root policy and module paths have separate jobs: the live policy drives
 		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
 		// parent-bound extension instances while constructing the child.
@@ -772,6 +698,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		// FORK(council): Council request controls (child cwd, capability snapshots, tool boundary, model pin).
+		applyForkExecutorOptions(request, policy, baseOptions);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
@@ -779,6 +707,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
 			try {
+				// FORK(council): isolate the child's own cwd, which a Council request may override.
 				isolationContext = await prepareIsolationContext(baseOptions.cwd);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);

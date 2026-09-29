@@ -42,7 +42,8 @@ import { renderContextUsage } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildHotkeysMarkdown } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
-import { type AsyncJobSnapshotItem, formatAdvisorModelLabel } from "../../session/agent-session";
+import type { AsyncJobSnapshotItem } from "../../session/agent-session";
+import { formatAdvisorModelLabel } from "../../session/session-advisors.fork";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import type { CompactMode } from "../../session/compact-modes";
 import type { NewSessionOptions } from "../../session/session-entries";
@@ -514,6 +515,7 @@ export class CommandController {
 							: "dim";
 				info += `\n${theme.fg(color, glyph)} ${theme.bold(a.name)} ${theme.fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
+					// FORK(advisor-label): routed selector plus `:<effort>`.
 					info += `${theme.fg("dim", "Model:")} ${formatAdvisorModelLabel(a.model, a.effort)}\n`;
 				}
 				if (a.model && usageReports) {
@@ -557,6 +559,7 @@ export class CommandController {
 		}
 		if (model) {
 			info += `${theme.bold("Provider")}\n`;
+			// FORK(advisor-label)
 			info += `${theme.fg("dim", "Model:")} ${formatAdvisorModelLabel(model, stats.advisors[0]?.effort)}\n`;
 		}
 		if (model && usageReports) {
@@ -690,10 +693,7 @@ export class CommandController {
 	}
 
 	handleHotkeysCommand(): void {
-		const hotkeys = buildHotkeysMarkdown({
-			keybindings: this.ctx.keybindings,
-			councilActive: this.ctx.hasActiveCouncil(),
-		});
+		const hotkeys = buildHotkeysMarkdown({ keybindings: this.ctx.keybindings });
 		showMarkdownPanel(this.ctx, "Keyboard Shortcuts", hotkeys);
 	}
 

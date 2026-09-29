@@ -66,6 +66,7 @@ export const agenticFixtures: Record<string, GalleryFixture> = {
 						contextWindow: 200_000,
 						cost: 0.12,
 						durationMs: 41_900,
+						// FORK(advisor-marker): demo the effort suffix and advisor `++` marker on the badge.
 						resolvedModel: "anthropic/claude-sonnet-4-5:high",
 						advisor: true,
 					},
@@ -93,6 +94,7 @@ export const agenticFixtures: Record<string, GalleryFixture> = {
 						requests: 6,
 						contextTokens: 23_100,
 						contextWindow: 200_000,
+						// FORK(advisor-marker): demo the effort suffix and advisor `++` marker on the badge.
 						resolvedModel: "anthropic/claude-sonnet-4-5:high",
 						advisor: true,
 						usage: fixtureUsage({ input: 52_600, output: 8_800 }, 0.12),

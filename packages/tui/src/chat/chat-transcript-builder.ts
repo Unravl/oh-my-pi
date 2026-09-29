@@ -18,6 +18,7 @@ import type { AdvisorMessageDetails } from "./messages";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "./messages";
 import { chatTranscriptDisplayPreferences as displayPreferences } from "./display-preferences";
 import type { MessageRenderer } from "./extension-types";
+import { appendInjectedCustomMessage } from "./chat-transcript-builder.fork";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "./messages";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -74,12 +75,6 @@ export interface ChatTranscriptBuilderDeps {
 	/** Session-scoped resolved destinations for model-authored Markdown links. */
 	linkTargets?: ReadonlyMap<string, string>;
 	requestRender: () => void;
-	/**
-	 * Optional escape hatch for host-specific custom-message components (e.g.
-	 * fork council cards). Called for every displayed custom/hook message before
-	 * the built-in dispatch; returning a component short-circuits the built-ins.
-	 */
-	getCustomComponent?: (message: Extract<AgentMessage, { role: "custom" | "hookMessage" }>) => Component | undefined;
 }
 
 export class ChatTranscriptBuilder {
@@ -543,11 +538,7 @@ export class ChatTranscriptBuilder {
 	}
 	#appendCustomMessage(message: Extract<AgentMessage, { role: "custom" | "hookMessage" }>): void {
 		if (!message.display) return;
-		const injected = this.#deps.getCustomComponent?.(message);
-		if (injected) {
-			this.container.addChild(injected);
-			return;
-		}
+		if (appendInjectedCustomMessage(this.#deps, this.container, message)) return; // FORK(council): host cards
 		if (message.customType === "async-result") {
 			const component = buildAsyncResultBlock(message);
 			this.container.addChild(component);

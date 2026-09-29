@@ -8,8 +8,6 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
-import type { CouncilCoordinatorHost } from "../council/coordinator";
-import { cfgCouncilTool } from "../council/settings";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -39,7 +37,6 @@ import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { AgentOutputManager } from "../task/output-manager";
-import type { Semaphore } from "../task/parallel";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import { type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -53,7 +50,7 @@ import { BashTool } from "./bash";
 import { type BuiltinToolName, type HiddenToolName, normalizeToolNames } from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
-import { ConveneTool } from "./convene";
+import { ConveneTool, isConveneToolAllowed } from "./index.fork";
 import { DebugTool } from "./debug";
 import { cfgIdaAvailable } from "../ida/install";
 import { EvalTool } from "./eval";
@@ -72,8 +69,7 @@ import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
-import type { CouncilAdjudicationHandler, PlanProposalHandler } from "./resolve";
-import { COUNCIL_DEVICE_NAME, councilRenderer } from "./resolve";
+import type { PlanProposalHandler } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -167,15 +163,6 @@ export type { VibeToolDetails } from "@oh-my-pi/pi-tui/tools/vibe";
 export * from "./write";
 export * from "./xdev";
 export * from "./yield";
-
-// Fork: the council adjudication device (`xd://council`) renders through a
-// renderer that lives here, not in @oh-my-pi/pi-tui. Chain it onto the tui
-// renderer registry after that module has installed its own lookup — importing
-// `toolRenderers` guarantees the tui module (and its lookup) evaluated first.
-import { setXdevRendererLookup } from "@oh-my-pi/pi-tui/tools/xdev";
-import { toolRenderers } from "@oh-my-pi/pi-tui/tools";
-setXdevRendererLookup(name => (name === COUNCIL_DEVICE_NAME ? councilRenderer : toolRenderers[name]));
-
 
 /** Tool type (AgentTool from pi-ai) */
 export type Tool = AgentTool<any, any, any>;
@@ -446,8 +433,6 @@ export interface ToolSession {
 	 * session never borrows the owning session's manager by accident.
 	 */
 	asyncJobManager?: AsyncJobManager;
-	/** Session-owned limiter shared by every task-spawn caller in this agent session. */
-	spawnSemaphore?: Semaphore;
 	/** MCP manager visible to subagents without relying on the process-global singleton. */
 	mcpManager?: MCPManager;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
@@ -511,14 +496,6 @@ export interface ToolSession {
 	peekPlanProposalHandler?(): PlanProposalHandler | undefined;
 	/** Register or clear the plan-proposal handler. Passing `null` clears it. */
 	setPlanProposalHandler?(handler: PlanProposalHandler | null): void;
-	/** Peek the adjudication handler installed by the active council run. */
-	peekCouncilHandler?(): CouncilAdjudicationHandler | undefined;
-	/** Register or clear the active council run's adjudication handler. */
-	setCouncilHandler?(handler: CouncilAdjudicationHandler | null): void;
-	/** Live surfaces the `convene` tool needs and a ToolSession cannot supply on its own: the owning
-	 *  `AgentSession` and its full `SessionManager`. Absent before the session finishes constructing,
-	 *  and in any host that never builds one. */
-	getCouncilHost?(): CouncilCoordinatorHost | undefined;
 	/** Get active checkpoint state if any. */
 	getCheckpointState?: () => CheckpointState | undefined;
 	/** Set or clear active checkpoint state. */
@@ -586,6 +563,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	find: s => new FindTool(s),
 	lsp: LspTool.createIf,
 	checkpoint: CheckpointTool.createIf,
+	// FORK(council): convene tool (tools/index.fork.ts).
 	convene: ConveneTool.createIf,
 	rewind: RewindTool.createIf,
 	context_notes: ContextNotesTool.createIf,
@@ -748,6 +726,8 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		}
 	}
 	const isToolAllowed = (name: string) => {
+		// FORK(council): convene availability (tools/index.fork.ts).
+		if (name === "convene") return isConveneToolAllowed(session);
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
 		// finish the interview with `goal create`, which turns goal mode on. Once
@@ -782,10 +762,6 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		// Advertised to subagents too: a child may `consult` the reviewers even though `plan` refuses
-		// below the main session. A restricted council child never reaches here — its own five-tool
-		// slate omits `convene`, which is what stops a reviewer convening the council that spawned it.
-		if (name === "convene") return cfgCouncilTool.get(session.settings) && !restrictToolNames;
 		// Subagents never block on `wait`: owned job results re-wake their run
 		// through the executor's quiescence barrier, and parent messages steer them.
 		if (name === "wait") {
@@ -981,9 +957,7 @@ export type {
 	CollapsedTodoSelection,
 } from "@oh-my-pi/pi-tui/tools/todo";
 export type { ThinkRenderArgs } from "@oh-my-pi/pi-tui/tools/think";
-// ResolutionDeviceName comes from the `export *` of ./resolve above: the fork's
-// union includes the council device, so it must not be shadowed by pi-tui's.
-export type { ResolveDetails } from "@oh-my-pi/pi-tui/tools/resolve";
+export type { ResolutionDeviceName, ResolveDetails } from "@oh-my-pi/pi-tui/tools/resolve";
 export type {
 	GhToolDetails,
 	GhPrCheckoutSummary,

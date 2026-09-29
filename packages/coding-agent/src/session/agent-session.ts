@@ -231,12 +231,12 @@ import { releaseComputerSessionsForOwner } from "../tools/computer/supervisor";
 import { isAutoQaEnabled } from "../tools/report-tool-issue";
 import {
 	buildResolveReminderMessage,
-	type CouncilAdjudicationHandler,
 	isPreviewResolutionToolCall,
 	isProposeToolCall,
 	type PlanProposalHandler,
 	writeDeviceDispatch,
 } from "../tools/resolve";
+import type { CouncilAdjudicationHandler } from "../tools/resolve.fork";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { supportsExternalThinking } from "../tools/think";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -284,6 +284,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import { bindCustomMessageDelivery } from "./agent-session.fork";
 import { writeArtifact } from "./artifacts";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -414,7 +415,6 @@ import { YieldQueue } from "./yield-queue";
 export * from "./agent-session-events";
 export * from "./agent-session-types";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
-export { formatAdvisorModelLabel } from "./session-advisors";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
 
@@ -650,7 +650,6 @@ export class AgentSession implements SettingsScope {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
-	readonly #toolSession: ToolSession | undefined;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
@@ -1401,7 +1400,6 @@ export class AgentSession implements SettingsScope {
 		this.#codeModeState = config.codeModeState ?? {};
 		this.sessionManager = config.sessionManager;
 		this.settings = config.settings;
-		this.#toolSession = config.toolSession;
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
@@ -1447,12 +1445,13 @@ export class AgentSession implements SettingsScope {
 		const ircHost: IrcBridgeHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
-			settings: this.settings,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
+			// FORK(irc): settings and ephemeral turns for IRC auto-replies.
+			settings: this.settings,
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 		};
 		this.#irc = new IrcBridge(ircHost);
@@ -1543,6 +1542,8 @@ export class AgentSession implements SettingsScope {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			// FORK(council): pinned-model sessions disable automatic model switches.
+			modelSwitchPolicy: config.modelSwitchPolicy,
 			modelRegistry: this.#modelRegistry,
 			configWarnings: this.configWarnings,
 			model: () => this.model,
@@ -1576,12 +1577,7 @@ export class AgentSession implements SettingsScope {
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
-		this.#recovery = new TurnRecovery(recoveryHost, {
-			initialRetryFallback: config.initialRetryFallback,
-			modelSwitchPolicy: Object.freeze({
-				allowAutomaticSwitches: config.modelSwitchPolicy?.allowAutomaticSwitches ?? true,
-			}),
-		});
+		this.#recovery = new TurnRecovery(recoveryHost, { initialRetryFallback: config.initialRetryFallback });
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
@@ -1848,6 +1844,7 @@ export class AgentSession implements SettingsScope {
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
+			// FORK(image-describe): vision-role notices from the provider boundary.
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
@@ -2118,7 +2115,6 @@ export class AgentSession implements SettingsScope {
 			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
-
 			setSkipPostTurnMaintenance: timestamp => {
 				this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = timestamp;
 				if (timestamp === undefined) this.#skippedPostTurnSpeculationCompletion = undefined;
@@ -2435,7 +2431,7 @@ export class AgentSession implements SettingsScope {
 		this.#planProposalHandler = handler ?? undefined;
 	}
 
-	/** Adjudication handler consulted by `xd://council` while a council run is active. */
+	// FORK(council): adjudication handler consulted by `xd://council` while a council run is active.
 	#councilHandler: CouncilAdjudicationHandler | undefined;
 
 	peekCouncilHandler(): CouncilAdjudicationHandler | undefined {
@@ -2446,10 +2442,10 @@ export class AgentSession implements SettingsScope {
 		this.#councilHandler = handler ?? undefined;
 	}
 
-	#sessionTransitionReconciler: (() => Promise<void>) | undefined;
+	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
 
-	setSessionTransitionReconciler(reconciler: (() => Promise<void>) | null): void {
-		this.#sessionTransitionReconciler = reconciler ?? undefined;
+	setSessionBeforeSwitchReconciler(reconciler: (() => Promise<void>) | null): void {
+		this.#sessionBeforeSwitchReconciler = reconciler ?? undefined;
 	}
 
 	#sessionSwitchReconciler: (() => Promise<void>) | undefined;
@@ -5154,23 +5150,17 @@ export class AgentSession implements SettingsScope {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
-		// An identity-transition reconciler rejection (bounded Council quiescence missing its
-		// deadline) is a *transition* failure, not a reason to abandon terminal teardown: session
-		// exit recording, prompt/agent abort, memory, jobs, providers, files, and listeners must all
-		// still run. Capture it, finish disposal, then rethrow so the host logs it and exits nonzero.
-		let reconcilerFailed = false;
-		let reconcilerFailure: unknown;
-		try {
-			await this.#sessionTransitionReconciler?.();
-		} catch (error) {
-			reconcilerFailed = true;
-			reconcilerFailure = error;
-		}
 		this.#recordSessionExit(options.reason ?? "dispose");
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
 		this.#cancelFatalRecoveryHint?.();
 		this.#cancelFatalRecoveryHint = undefined;
+		// FORK(council): a reconciler rejection (Council quiescence missing its deadline) must not
+		// abandon teardown; capture it, finish disposal, then rethrow so the host exits nonzero.
+		const reconcilerFailure = await this.#sessionBeforeSwitchReconciler?.().then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
 		try {
 			await emitSessionShutdownEvent(this.#extensionRunner);
 		} catch (error) {
@@ -5302,7 +5292,8 @@ export class AgentSession implements SettingsScope {
 				this.#releaseRetainedSessionMemory();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
-		if (reconcilerFailed) throw reconcilerFailure;
+		// FORK(council): rethrow the captured reconciler failure after full teardown.
+		if (reconcilerFailure) throw reconcilerFailure.error;
 	}
 
 	/** Drop the in-memory conversation state after the terminal dispose flush. */
@@ -5719,12 +5710,12 @@ export class AgentSession implements SettingsScope {
 		return this.#tools.hasEditTool;
 	}
 
-	/** Exact mutable ToolSession shared by the SDK's mounted tool instances. */
+	// FORK(council): the SDK's shared mutable ToolSession (the SDK passes it as `evalToolSession`).
 	getToolSession(): ToolSession {
-		if (!this.#toolSession) {
+		if (!this.#evalToolSession) {
 			throw new Error("ToolSession is unavailable on directly constructed AgentSession");
 		}
-		return this.#toolSession;
+		return this.#evalToolSession;
 	}
 
 	/** Looks up a registered tool by name. */
@@ -6798,7 +6789,7 @@ export class AgentSession implements SettingsScope {
 		if (normalizedImages?.length) {
 			userContent.push(...normalizedImages);
 		}
-		// Image attachment: optionally describe via the vision-role model and inject the
+		// Text-only model + image attachment: describe via a vision model and inject the
 		// description as a hidden companion (the image stays in the visible user message).
 		const imageDescriptionNotice = normalizedImages?.length
 			? await this.#buildImageDescriptionNotice(normalizedImages)
@@ -6915,7 +6906,7 @@ export class AgentSession implements SettingsScope {
 		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice"> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
-			/** Called synchronously only after the idle guard wins, immediately before prompt ownership begins. */
+			// FORK(council): called synchronously only after the idle guard wins, right before prompt ownership begins.
 			onPromptStart?: () => void;
 		},
 	): Promise<boolean> {
@@ -6927,6 +6918,7 @@ export class AgentSession implements SettingsScope {
 		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice"> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
+			// FORK(council): see promptCustomMessage.
 			onPromptStart?: () => void;
 		},
 	): Promise<boolean> {
@@ -6950,6 +6942,7 @@ export class AgentSession implements SettingsScope {
 			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice"> & {
 					queueChipText?: string;
 					queueOnly?: boolean;
+					// FORK(council): see promptCustomMessage.
 					onPromptStart?: () => void;
 			  })
 			| undefined,
@@ -7020,7 +7013,6 @@ export class AgentSession implements SettingsScope {
 			timestamp: Date.now(),
 		};
 
-		options?.onPromptStart?.();
 		outcome.sessionClaimed = await this.#promptWithMessage(customMessage, textContent, {
 			...options,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
@@ -7163,12 +7155,16 @@ export class AgentSession implements SettingsScope {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			// FORK(council): see promptCustomMessage.
+			onPromptStart?: () => void;
 		},
 	): Promise<boolean> {
 		// Returns false when the prompt was dropped before reaching the agent —
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
 		// the typed text back to the host instead of losing it.
+		// FORK(council): Council's promptCustomMessage hook, synchronously before prompt ownership begins.
+		options?.onPromptStart?.();
 		this.#beginInFlight();
 		const generation = this.#promptGeneration;
 		this.#promptSequence++;
@@ -7674,7 +7670,7 @@ export class AgentSession implements SettingsScope {
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
-		// Image attachment: optionally describe via the vision-role model and enqueue the
+		// Text-only model + image attachment: describe via a vision model and enqueue the
 		// description as a hidden companion immediately before the user message.
 		const imageDescriptionNotice = preprocessed
 			? preprocessed.descriptionNotice
@@ -7976,9 +7972,8 @@ export class AgentSession implements SettingsScope {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
-			/** Skip delivery if the active session changed while asynchronous normalization was pending. */
+			// FORK(council): session-bound delivery (see bindCustomMessageDelivery).
 			expectedSessionId?: string;
-			/** Set to true only after the session-bound message is appended or queued. */
 			deliveryReceipt?: { delivered: boolean };
 		},
 	): Promise<boolean> {
@@ -7992,6 +7987,7 @@ export class AgentSession implements SettingsScope {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			// FORK(council): session-bound delivery (see bindCustomMessageDelivery).
 			expectedSessionId?: string;
 			deliveryReceipt?: { delivered: boolean };
 		},
@@ -8020,6 +8016,7 @@ export class AgentSession implements SettingsScope {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					// FORK(council): session-bound delivery (see bindCustomMessageDelivery).
 					expectedSessionId?: string;
 					deliveryReceipt?: { delivered: boolean };
 			  }
@@ -8049,17 +8046,14 @@ export class AgentSession implements SettingsScope {
 			timestamp: Date.now(),
 		};
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
-		const confirmDelivery = () => {
-			if (options?.deliveryReceipt) options.deliveryReceipt.delivered = true;
-		};
-		if (options?.expectedSessionId && this.sessionManager.getSessionId() !== options.expectedSessionId) return false;
+		// FORK(council): skip delivery bound to a session that changed during normalization.
+		if (!bindCustomMessageDelivery(this.sessionManager.getSessionId(), options)) return false;
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
-				confirmDelivery();
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
@@ -8078,7 +8072,6 @@ export class AgentSession implements SettingsScope {
 			} else {
 				this.agent.steer(normalizedAppMessage);
 			}
-			confirmDelivery();
 			this.#scheduleIdleQueueDrain();
 			return false;
 		}
@@ -8087,10 +8080,8 @@ export class AgentSession implements SettingsScope {
 			if (options?.triggerTurn) {
 				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-					confirmDelivery();
 					return false;
 				}
-				confirmDelivery();
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
@@ -8104,7 +8095,6 @@ export class AgentSession implements SettingsScope {
 				normalizedAppMessage.details,
 				normalizedAppMessage.attribution,
 			);
-			confirmDelivery();
 			return false;
 		}
 
@@ -8141,10 +8131,8 @@ export class AgentSession implements SettingsScope {
 		if (options?.triggerTurn) {
 			if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				confirmDelivery();
 				return false;
 			}
-			confirmDelivery();
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
 			return outcome.sessionClaimed;
 		}
@@ -8157,7 +8145,6 @@ export class AgentSession implements SettingsScope {
 			normalizedAppMessage.details,
 			normalizedAppMessage.attribution,
 		);
-		confirmDelivery();
 		return false;
 	}
 
@@ -8579,10 +8566,6 @@ export class AgentSession implements SettingsScope {
 	 * foreground provider session while its request is waiting.
 	 * `customSystemPrompt` swaps the title prompt for special-purpose titling
 	 * (e.g. plan-save filename topics) without touching the session override.
-	 *
-	 * A caller that supplies its own `signal` has it unioned with the session's, so whichever fires
-	 * first cancels the provider request rather than leaving it to bill against a result nobody
-	 * will read.
 	 */
 	async generateTitle(
 		firstMessage: string,
@@ -8783,7 +8766,8 @@ export class AgentSession implements SettingsScope {
 				return false;
 			}
 		}
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before every session identity transition.
+		await this.#sessionBeforeSwitchReconciler?.();
 
 		this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
@@ -8917,7 +8901,8 @@ export class AgentSession implements SettingsScope {
 				return false;
 			}
 		}
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before every session identity transition.
+		await this.#sessionBeforeSwitchReconciler?.();
 
 		await this.#bash.flushPending();
 		// Flush current session to ensure all entries are written
@@ -8980,7 +8965,8 @@ export class AgentSession implements SettingsScope {
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before every session identity transition.
+		await this.#sessionBeforeSwitchReconciler?.();
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
 
@@ -9813,6 +9799,7 @@ export class AgentSession implements SettingsScope {
 	}
 
 	/** Delivers an IRC message into this recipient session. */
+	// FORK(irc): `expectsReply` lets the bridge answer an awaited question.
 	deliverIrcMessage(msg: IrcMessage, opts?: { expectsReply?: boolean }): Promise<"injected" | "woken"> {
 		return this.#irc.deliver(msg, opts);
 	}
@@ -10123,7 +10110,8 @@ export class AgentSession implements SettingsScope {
 			}
 		}
 
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before disconnect; upstream runs this after abort.
+		await this.#sessionBeforeSwitchReconciler?.();
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
 
@@ -10499,7 +10487,8 @@ export class AgentSession implements SettingsScope {
 			}
 			skipConversationRestore = result?.skipConversationRestore ?? false;
 		}
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before every session identity transition.
+		await this.#sessionBeforeSwitchReconciler?.();
 
 		// Clear pending messages (bound to old session state)
 		this.#pendingNextTurnMessages = [];
@@ -10618,7 +10607,8 @@ export class AgentSession implements SettingsScope {
 		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
-		await this.#sessionTransitionReconciler?.();
+		// FORK(council): quiesce Council (and live-command/vibe) before every session identity transition.
+		await this.#sessionBeforeSwitchReconciler?.();
 
 		await withTimeout(
 			this.#cancelPostPromptTasks(),

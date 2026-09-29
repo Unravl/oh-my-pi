@@ -240,12 +240,38 @@ export async function resolveCouncilPublicationTarget(
 /** Strips the `council-` prefix and whichever published stem the promised name carries. */
 const PROMISED_STEM_PATTERN = new RegExp(`-(?:${Object.values(COUNCIL_OUTPUT_STEMS).join("|")})\\.md$`);
 
+/**
+ * Mirrors state.ts's `COUNCIL_OUTPUT_PATH_PATTERN`: the namespaced grammar whose second capture is
+ * the published stem. A manifest is refused at parse when its origin and stem disagree; the same
+ * refusal applies at publication time so a caller cannot commit a file the manifest would reject.
+ */
+const COUNCIL_OUTPUT_PATH_PATTERN = /^council-([a-z0-9]+(?:-[a-z0-9]+)*)-(plan|brief)\.md$/;
+
+/**
+ * The stem is what keeps an agent-origin brief out of `listPlanFiles`, so an origin/stem mismatch is
+ * refused rather than honoured: committing it would either hide an operator's plan or offer an
+ * agent's brief for execution. Legacy `plans/<slug>.md` carries no stem and predates origins, so it
+ * is exempt — exactly like the parse-side check in state.ts.
+ */
+export function assertCouncilOutputPathMatchesOrigin(outputPath: string, origin: CouncilRunOrigin): void {
+	const stem = COUNCIL_OUTPUT_PATH_PATTERN.exec(outputPath)?.[2];
+	const expectedStem = COUNCIL_OUTPUT_STEMS[origin];
+	if (stem !== undefined && stem !== expectedStem) {
+		throw new CouncilPublicationError(
+			"INVALID_TARGET",
+			`Council outputPath expected a -${expectedStem}.md stem for a ${origin}-origin run: ${outputPath}`,
+		);
+	}
+}
+
 /** Revalidate a manifest's already-promised target without allocating a collision suffix. */
 export async function resolvePromisedCouncilPublicationTarget(
 	planRoot: string,
 	outputPath: string,
+	origin: CouncilRunOrigin,
 	options: CouncilPublicationDurabilityOptions = {},
 ): Promise<CouncilPublicationTarget> {
+	assertCouncilOutputPathMatchesOrigin(outputPath, origin);
 	const canonicalPlanRoot = await ensureCouncilPlanRoot(planRoot, options);
 	const absolutePath = resolvePromisedTarget(canonicalPlanRoot, outputPath);
 	const fileName = path.basename(absolutePath);
@@ -493,16 +519,27 @@ export async function publishCouncilPlan(options: {
 	/** Session-local plan root; a council run publishes nothing into the working tree. */
 	planRoot: string;
 	outputPath: string;
+	/** Run origin; the outputPath stem must agree with it, mirroring the manifest parse-side refusal. */
+	origin: CouncilRunOrigin;
 	content: string;
 	published?: CouncilPublishedArtifact;
 	now?: string;
 	/** Recovery-only opt-in to adopt an existing promised target after exact durable-content verification. */
 	resume?: boolean;
 	adoptExisting?: boolean;
+	/**
+	 * Fresh publishes only: a commit-time EEXIST on a non-legacy target retries allocation ONCE
+	 * (next collision suffix) before surfacing terminal. Promised/recovery paths keep their
+	 * immutable, no-retry semantics regardless of this flag.
+	 */
+	collisionRetry?: boolean;
 	durability?: CouncilPublicationDurabilityOptions;
 	signal?: AbortSignal;
 }): Promise<CouncilPublicationResult> {
 	const durability = options.durability ?? {};
+	assertCouncilOutputPathMatchesOrigin(options.outputPath, options.origin);
+	// Undefined for a legacy `plans/<slug>.md` output, which has no allocation namespace to retry in.
+	const namespacedMatch = COUNCIL_OUTPUT_PATH_PATTERN.exec(options.outputPath);
 	options.signal?.throwIfAborted();
 	const canonicalPlanRoot = await ensureCouncilPlanRoot(options.planRoot, durability);
 	const finalPath = resolvePromisedTarget(canonicalPlanRoot, options.outputPath);
@@ -530,18 +567,41 @@ export async function publishCouncilPlan(options: {
 			idempotent: true,
 		};
 	}
-	options.signal?.throwIfAborted();
-	const staged = await stageCouncilPublication(targetDirectory, options.content, durability);
-	await commitStagedCouncilPublication(staged, finalPath, {
-		...durability,
-		signal: options.signal,
-		...(mayAdopt ? { adoptExisting: adoptionReference } : {}),
-	});
-	return {
-		sha256: staged.sha256,
-		bytes: staged.bytes,
-		publishedAt: options.now ?? new Date().toISOString(),
-		path: options.outputPath,
-		idempotent: false,
+	const commitOnce = async (outputPath: string, finalTargetPath: string): Promise<CouncilPublicationResult> => {
+		options.signal?.throwIfAborted();
+		const staged = await stageCouncilPublication(targetDirectory, options.content, durability);
+		await commitStagedCouncilPublication(staged, finalTargetPath, {
+			...durability,
+			signal: options.signal,
+			...(mayAdopt ? { adoptExisting: adoptionReference } : {}),
+		});
+		return {
+			sha256: staged.sha256,
+			bytes: staged.bytes,
+			publishedAt: options.now ?? new Date().toISOString(),
+			path: outputPath,
+			idempotent: false,
+		};
 	};
+	try {
+		return await commitOnce(options.outputPath, finalPath);
+	} catch (error) {
+		const retryable =
+			options.collisionRetry === true &&
+			!mayAdopt &&
+			error instanceof CouncilPublicationError &&
+			error.code === "EEXIST" &&
+			namespacedMatch !== null;
+		if (!retryable) throw error;
+	}
+	// One recovery swing: the promise-time target was taken between allocation and commit (the
+	// classic case being a dangling symlink planted in the shared session root). Reallocate and
+	// commit there; if that collides too, the terminal error surfaces unchanged.
+	const retryTarget = await resolveCouncilPublicationTarget(
+		canonicalPlanRoot,
+		namespacedMatch![1]!,
+		options.origin,
+		durability,
+	);
+	return commitOnce(retryTarget.relativePath, retryTarget.absolutePath);
 }

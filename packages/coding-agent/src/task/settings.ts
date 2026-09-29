@@ -415,6 +415,7 @@ export const cfgTaskPrewalk = register({
 export const cfgTaskShowResolvedModelBadge = register({
 	id: "task.showResolvedModelBadge",
 	type: "boolean",
+	// FORK(subagent-badge): on by default; the description names the ++ advisor marker.
 	default: true,
 	ui: {
 		tab: "appearance",

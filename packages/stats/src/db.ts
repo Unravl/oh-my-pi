@@ -416,6 +416,7 @@ function getCatalogCost(provider: string, modelId: string): ModelCost | null {
 export function isScheduledCatalogModel(provider: string, modelId: string): boolean {
 	return getCatalogCost(provider, modelId)?.timeBased != null;
 }
+
 function calculateCatalogCost(
 	provider: string,
 	modelId: string,
@@ -499,6 +500,7 @@ function resolveStoredCost(stats: MessageStatsInput): ResolvedCost {
 		unpriced: false,
 	};
 }
+
 function calculateNoCacheInputCost(
 	provider: string,
 	modelId: string,

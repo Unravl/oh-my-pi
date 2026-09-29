@@ -41,7 +41,6 @@ function model(provider: string, id: string): Model<Api> {
  * `fallback` picks what the target does with the switch it was handed:
  * - `"served"` settles a real turn on it, which moves attribution.
  * - `"unproven"` errors on its first request, producing none of the run's work.
- * - `"none"` never applies the fallback, exercising the un-fallbacked path.
  */
 function createYieldingSession(
 	fallback: "served" | "unproven" | "none" = "served",
@@ -53,9 +52,7 @@ function createYieldingSession(
 		agent: { state: { systemPrompt: ["test"] } },
 		state: { messages: [] },
 		model: model("primary", "bad-runtime-model"),
-		servingModel: (fallback === "none" ? undefined : { selector: "primary/bad-runtime-model", isFallback: false }) as
-			| ServingModel
-			| undefined,
+		servingModel: { selector: "primary/bad-runtime-model", isFallback: false } as ServingModel | undefined,
 		extensionRunner: undefined,
 		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => ["yield"],
@@ -644,9 +641,6 @@ describe("subagent runtime model resolution", () => {
 		let childModelPatternAuthFallback: unknown;
 		let childModelPatternFallbackRole: unknown;
 		let childModelPatternDefaultFallbackChain: unknown;
-		const resolvedAfterExtensions = model("openai-codex", "gpt-5.5");
-		let persistedInit: { resolvedModel?: string; authFallbackUsed?: boolean } | undefined;
-		const progressFallbackFlags: Array<boolean | undefined> = [];
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childModel = options.model;
@@ -654,25 +648,11 @@ describe("subagent runtime model resolution", () => {
 			childModelPatternAuthFallback = options.modelPatternAuthFallback;
 			childModelPatternFallbackRole = options.modelPatternFallbackRole;
 			childModelPatternDefaultFallbackChain = options.modelPatternDefaultFallbackChain;
-			const session = createYieldingSession("none");
-			session.sessionManager.appendSessionInit = init => {
-				persistedInit = init;
-				return "session-init";
-			};
-			return {
-				session,
-				extensionsResult: {},
-				setToolUIContext: () => {},
-				deferredModelResolution: {
-					resolvedSelector: "openai-codex/gpt-5.5:auto",
-					resolvedModel: resolvedAfterExtensions,
-					authFallbackUsed: true,
-				},
-			} as never;
+			return { session: createYieldingSession(), extensionsResult: {}, setToolUIContext: () => {} } as never;
 		});
 
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
-		const result = await runSubprocess({
+		await runSubprocess({
 			cwd: "/tmp",
 			agent,
 			task: "work",
@@ -691,7 +671,6 @@ describe("subagent runtime model resolution", () => {
 				getApiKey: async () => "test-key",
 			} as never,
 			enableLsp: false,
-			onProgress: progress => progressFallbackFlags.push(progress.authFallbackUsed),
 		});
 
 		expect(childModel).toBeUndefined();
@@ -699,121 +678,5 @@ describe("subagent runtime model resolution", () => {
 		expect(childModelPatternAuthFallback).toBe("openai-codex/gpt-5.5");
 		expect(childModelPatternFallbackRole).toBe("subagent:issue-4421");
 		expect(childModelPatternDefaultFallbackChain).toEqual(["openai-codex/gpt-5.6-sol"]);
-		expect(progressFallbackFlags).toContain(true);
-		expect(result.resolvedModel).toBe("openai-codex/gpt-5.5:auto");
-		expect(result.authFallbackUsed).toBe(true);
-		expect(persistedInit).toMatchObject({
-			resolvedModel: "openai-codex/gpt-5.5:auto",
-			authFallbackUsed: true,
-		});
-	});
-
-	it("keeps a pinned model fixed across auth, prewalk, and retry fallback policy", async () => {
-		const primary = model("primary", "requested-model");
-		const parent = model("parent", "authenticated-model");
-		let selectedModel: Model | undefined;
-		let pinModel: boolean | undefined;
-		let authFallback: string | undefined;
-		let fallbackRole: string | undefined;
-		let defaultFallbackChain: string[] | undefined;
-		let retryFallbackChains: unknown;
-		let retryModelFallback: boolean | undefined;
-		let prewalk: unknown;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			if (!options) throw new Error("Expected createAgentSession options");
-			selectedModel = options.model;
-			pinModel = options.pinModel;
-			authFallback = options.modelPatternAuthFallback;
-			fallbackRole = options.modelPatternFallbackRole;
-			defaultFallbackChain = options.modelPatternDefaultFallbackChain;
-			retryFallbackChains = options.settings?.get("retry.fallbackChains");
-			retryModelFallback = options.settings?.get("retry.modelFallback");
-			prewalk = options.prewalk;
-			return { session: createYieldingSession("none"), extensionsResult: {}, setToolUIContext: () => {} } as never;
-		});
-		let authChecks = 0;
-		const agent: AgentDefinition = {
-			name: "task",
-			description: "test",
-			systemPrompt: "test",
-			source: "bundled",
-			prewalk: "parent/authenticated-model",
-		};
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: "work",
-			index: 0,
-			id: "pinned-model",
-			modelOverride: ["primary/requested-model", "parent/authenticated-model"],
-			parentActiveModelPattern: "parent/authenticated-model",
-			pinModel: true,
-			settings: Settings.isolated({
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: ["parent/authenticated-model"] },
-			}),
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [primary, parent],
-				getApiKey: async () => {
-					authChecks++;
-					return "test-key";
-				},
-			} as never,
-			enableLsp: false,
-		});
-
-		expect(selectedModel).toBe(primary);
-		expect(pinModel).toBe(true);
-		expect(authChecks).toBe(0);
-		expect(authFallback).toBeUndefined();
-		expect(fallbackRole).toBeUndefined();
-		expect(defaultFallbackChain).toBeUndefined();
-		// Upstream's inherited-chain design installs a `subagent:<id>` runtime
-		// chain for every child; a pinned spawn keeps inheriting `default` (the
-		// pin gates auth fallback, not the runtime recovery chain).
-		expect(retryFallbackChains).toEqual({
-			default: ["parent/authenticated-model"],
-			"subagent:pinned-model": ["parent/authenticated-model"],
-		});
-		expect(retryModelFallback).toBe(true);
-		expect(prewalk).toBeUndefined();
-		expect(result.resolvedModel).toBe("primary/requested-model");
-		expect(result.authFallbackUsed).toBeUndefined();
-	});
-
-	it("telemeters normal authenticated-parent fallback in progress and the settled result", async () => {
-		const primary = model("primary", "unauthed-model");
-		const parent = model("parent", "authenticated-model");
-		let selectedModel: Model | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			if (!options) throw new Error("Expected createAgentSession options");
-			selectedModel = options.model;
-			return { session: createYieldingSession("none"), extensionsResult: {}, setToolUIContext: () => {} } as never;
-		});
-		const progressFallbackFlags: Array<boolean | undefined> = [];
-		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: "work",
-			index: 0,
-			id: "auth-fallback-telemetry",
-			modelOverride: "primary/unauthed-model",
-			parentActiveModelPattern: "parent/authenticated-model",
-			settings: Settings.isolated(),
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [primary, parent],
-				getApiKey: async (candidate: Model) => (candidate.provider === "parent" ? "authenticated-key" : undefined),
-			} as never,
-			enableLsp: false,
-			onProgress: progress => progressFallbackFlags.push(progress.authFallbackUsed),
-		});
-
-		expect(selectedModel).toBe(parent);
-		expect(progressFallbackFlags).toContain(true);
-		expect(result.resolvedModel).toBe("parent/authenticated-model");
-		expect(result.authFallbackUsed).toBe(true);
 	});
 });

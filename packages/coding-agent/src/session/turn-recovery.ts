@@ -46,7 +46,6 @@ import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type {
 	InitialRetryFallbackState,
-	ModelSwitchPolicy,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
@@ -84,6 +83,8 @@ import {
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
 } from "./settings";
+// FORK(council): load the host/config augmentations wherever turn recovery is compiled.
+import "./turn-recovery.fork";
 
 const THINKING_LOOP_REDIRECT_TYPE = "thinking-loop-redirect";
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -265,7 +266,6 @@ export interface TurnRecoveryHost {
 /** Construction-time retry state restored from model selection. */
 export interface TurnRecoveryOptions {
 	initialRetryFallback?: InitialRetryFallbackState;
-	modelSwitchPolicy?: Readonly<ModelSwitchPolicy>;
 }
 
 type PendingRetryError = {
@@ -289,7 +289,8 @@ type UsageLimitOutcome = {
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
-	readonly #modelSwitchPolicy: Readonly<ModelSwitchPolicy>;
+	// FORK(council): construction-time model-switch policy (see turn-recovery.fork.ts).
+	readonly #allowAutomaticSwitches: boolean;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -345,9 +346,8 @@ export class TurnRecovery {
 
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
-		this.#modelSwitchPolicy = Object.freeze({
-			allowAutomaticSwitches: options.modelSwitchPolicy?.allowAutomaticSwitches ?? true,
-		});
+		// FORK(council): automatic model switches default to allowed.
+		this.#allowAutomaticSwitches = host.modelSwitchPolicy?.allowAutomaticSwitches ?? true;
 		if (options.initialRetryFallback) {
 			this.#activeRetryFallback = {
 				...options.initialRetryFallback,
@@ -1765,7 +1765,8 @@ export class TurnRecovery {
 			return false;
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings)) return false;
-		if (!this.#modelSwitchPolicy.allowAutomaticSwitches) return false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		if (!this.#allowAutomaticSwitches) return false;
 
 		let fallback: { role: string; selector: RetryFallbackSelector; apiKey: string } | undefined;
 		const ceiling = this.#host.thinkingLevelCeiling();
@@ -1904,7 +1905,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		options?: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; reason?: string },
 	): Promise<boolean> {
-		if (!this.#modelSwitchPolicy.allowAutomaticSwitches) return false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		if (!this.#allowAutomaticSwitches) return false;
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 		if (!candidate) {
@@ -2096,7 +2098,8 @@ export class TurnRecovery {
 	 * Requires the base model to exist in the registry.
 	 */
 	isFireworksFastFallbackEligible(message: AssistantMessage): boolean {
-		if (!this.#modelSwitchPolicy.allowAutomaticSwitches) return false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		if (!this.#allowAutomaticSwitches) return false;
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
@@ -2128,7 +2131,8 @@ export class TurnRecovery {
 	 * `pinFallback`), and turns that already emitted replay-unsafe output.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
-		if (!this.#modelSwitchPolicy.allowAutomaticSwitches) return false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		if (!this.#allowAutomaticSwitches) return false;
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
@@ -2165,7 +2169,8 @@ export class TurnRecovery {
 	 * model is not a fast variant, the base id is missing, or it has no key.
 	 */
 	async #tryFireworksFastFallback(currentSelector: string): Promise<boolean> {
-		if (!this.#modelSwitchPolicy.allowAutomaticSwitches) return false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		if (!this.#allowAutomaticSwitches) return false;
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
@@ -2425,8 +2430,8 @@ export class TurnRecovery {
 			}
 		}
 
-		const allowModelFallback =
-			this.#modelSwitchPolicy.allowAutomaticSwitches && options?.allowModelFallback !== false;
+		// FORK(council): pinned-model sessions never switch models automatically.
+		const allowModelFallback = this.#allowAutomaticSwitches && options?.allowModelFallback !== false;
 		const currentModel = this.#host.model();
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())

@@ -1,0 +1,48 @@
+// InferHub gateway deployment contract.
+//
+// InferHub is an OpenAI-compatible LLM router that bills per token in USDC
+// against a prepaid balance. Capability data is NOT restated in KDL: `GET
+// /v1/models` publishes each row's context window, output cap, modality, effort
+// vocabulary and per-ask pricing, and the runtime mapper maps all of it as
+// reported — with one correction, below. Only facts the gateway does not
+// publish live here.
+//
+// `runtime/behavior.kdl` lists inferhub under `reference-isolated-providers`:
+// InferHub resells other vendors' models under `<upstream>/<model-id>` ids at
+// per-ask bid rates. Its bare names reach into the same index the proxy
+// recovery path reads, where a routing variant (`claude-opus-4-6-thinking`)
+// must keep resolving to the canonical `claude-opus-4-6` reference instead of a
+// pooled resale row, and a bid rate is not the model's list price.
+provider "inferhub" {
+	default-model "zai/glm-5.3"
+	env "INFERHUB_API_KEY"
+	dynamic-models-authoritative #true
+	// Deliberately no `allow-unauthenticated`: `GET /v1/models` answers 401
+	// anonymously ("missing or malformed authorization") and 401
+	// `{"error":{"message":"invalid api key"}}` on a bad key (2026-09-18).
+	discovery label="InferHub"
+
+	// The roster also carries 132 `owned_by: "alias"` routing-combo rows that
+	// publish only id/object/created/owned_by/supports_cache, plus 4 rows whose
+	// `output_modality` is "image". The runtime mapper drops both: neither
+	// publishes capability or pricing metadata (2026-09-18).
+
+	// Wire takes `max_tokens`: `max_completion_tokens: 8` was ignored (271
+	// completion tokens, `finish_reason: "stop"`) while `max_tokens: 8`
+	// truncated (`finish_reason: "length"`, 8 tokens). Measured 2026-09-18.
+	max-tokens-field "max_tokens"
+	// Reasoning arrives under `reasoning_content` on both the final message and
+	// the streamed deltas. Measured 2026-09-18.
+	reasoning-content-field "reasoning_content"
+	// `reasoning_effort: "none"` returns zero reasoning tokens even though the
+	// rows' advertised ladder starts at `low`. Measured 2026-09-18.
+	reasoning-disable-mode "none-effort"
+	// The gateway takes `reasoning_effort`.
+	thinking-mode "effort"
+	// No `class`/`models` cascade rules for the ladder: each row's
+	// `reasoning_levels` array is mapped as published, and the mapper appends
+	// the `xhigh`/`max` rungs every reasoning route accepts. A `thinking-efforts`
+	// rule cannot express that — `resolveThinkingPolicy` treats the mapper's
+	// explicit ladder as authoritative and only backfills absent fields — so a
+	// cascade ladder here would be silently dead.
+}

@@ -1,11 +1,11 @@
 import { type Component, Container, Text } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { theme } from "@oh-my-pi/pi-tui/theme";
+import { replaceTabs, shortenEmbeddedPaths } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type CouncilRunStats, loadCouncilAdjudications, summarizeCouncilRun } from "../../council/stats";
 import { CouncilStorage, CouncilStorageError, councilArtifactUrl } from "../../council/storage";
 import type { CustomMessage } from "../../session/messages";
 import type { ToolSession } from "../../tools";
-import { replaceTabs, shortenEmbeddedPaths } from "@oh-my-pi/pi-tui/render/render-utils";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { renderCouncilStatsHeader } from "./council-stats";
 
 /**

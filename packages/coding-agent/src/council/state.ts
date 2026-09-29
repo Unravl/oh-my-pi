@@ -1,6 +1,13 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { COUNCIL_MAX_ACTIVE_REVIEWERS, COUNCIL_ROLE_ID, type CouncilConfig } from "./config";
+import {
+	COUNCIL_ADVISOR_ROLE,
+	COUNCIL_MAX_ACTIVE_REVIEWERS,
+	COUNCIL_PLANNER_ROLE,
+	COUNCIL_ADJUDICATOR_ROLE,
+	COUNCIL_ROLE_ID,
+	type CouncilConfig,
+} from "./config";
 import { sha256CouncilContent } from "./hash";
 import { DEFAULT_COUNCIL_INSTRUCTION_BYTES } from "./instructions";
 
@@ -268,20 +275,21 @@ export interface CouncilManifestV2 {
 
 export type CouncilManifest = CouncilManifestV2;
 
-const RUN_STATES: Record<CouncilRunState, true> = {
-	dispatching: true,
-	planning: true,
-	reviewing: true,
-	"awaiting-main": true,
-	adjudicating: true,
-	"round-transition": true,
-	publishing: true,
-	cancelling: true,
-	interrupted: true,
-	failed: true,
-	completed: true,
-	"completed-degraded": true,
-};
+// One enumeration: the map is derived from the exported tuple so a new state cannot be added to
+// one and forgotten in the other.
+const RUN_STATES: Record<CouncilRunState, true> = Object.fromEntries(
+	COUNCIL_RUN_STATES.map(state => [state, true as const]),
+) as Record<CouncilRunState, true>;
+
+/** `provider/id` identity string for a resolved model. Shared by every council surface that names a model. */
+export function modelIdentity(model: { provider: string; id: string }): string {
+	return `${model.provider}/${model.id}`;
+}
+
+/** Thinking effort as the manifest stores it: a string when configured, null otherwise. */
+export function nullableEffort(effort: unknown): string | null {
+	return typeof effort === "string" ? effort : null;
+}
 const MEMBER_STATUSES: Record<CouncilMemberStatus, true> = {
 	pending: true,
 	running: true,
@@ -501,6 +509,9 @@ function validateConfigMember(value: unknown, field: string, index: number): Cou
 	assertExactKeys(member, field, ["role", "enabled", "order", "round"]);
 	const role = requireString(member.role, `${field}.role`);
 	if (!COUNCIL_ROLE_ID.test(role)) invalid(`${field}.role`, "invalid council role identifier");
+	if (role === COUNCIL_PLANNER_ROLE || role === COUNCIL_ADJUDICATOR_ROLE || role === COUNCIL_ADVISOR_ROLE) {
+		invalid(`${field}.role`, `'${role}' is a reserved council role and cannot be a roster member`);
+	}
 	const enabled = requireBoolean(member.enabled, `${field}.enabled`);
 	const order = requireCount(member.order, `${field}.order`);
 	if (order !== index) invalid(`${field}.order`, `expected ordered slot ${index}`);
@@ -843,6 +854,16 @@ function decodeCouncilManifestV1(manifest: Record<string, unknown>): Record<stri
 	return decoded;
 }
 
+/**
+ * Why a child `advisor` flag disagrees with the configuration it derives from. Dispatch preflight
+ * derives every flag from `council.advisor.<scope>` — except on an agent-origin run, where the
+ * shared-advisor correlation that disqualifies consults disqualifies agent-convened dispatches too,
+ * so preflight forces every flag off regardless of the toggles. The v1 upgrade path is unambiguous
+ * under both rules: it fabricates toggles and flags that are all `false` on a command-origin run.
+ */
+const advisorFlagRefusal = (origin: CouncilRunOrigin, scope: "planner" | "reviewers" | "adjudicator"): string =>
+	origin === "agent" ? "an agent-origin run never attaches an advisor" : `must match council.advisor.${scope}`;
+
 /** Strictly parses the durable envelope. Referenced artifact content is verified by CouncilStorage.load. */
 export function parseCouncilManifest(value: unknown): CouncilManifest {
 	const raw = requireRecord(value, "root");
@@ -885,17 +906,15 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 			invalid("origin", `expected one of ${Object.keys(RUN_ORIGINS).join(", ")}`);
 		}
 	}
+	const origin = (manifest.origin as CouncilRunOrigin) ?? DEFAULT_COUNCIL_RUN_ORIGIN;
 	// The stem is what keeps an agent-origin brief out of `listPlanFiles`, so a manifest whose origin
 	// and stem disagree is corrupt rather than merely odd: honouring it would either hide an
 	// operator's plan or offer an agent's brief for execution. Legacy `plans/<slug>.md` carries no
 	// stem and predates origins, so it is exempt.
 	const stem = COUNCIL_OUTPUT_PATH_PATTERN.exec(outputPath)?.[2];
-	const expectedStem = COUNCIL_OUTPUT_STEMS[(manifest.origin as CouncilRunOrigin) ?? DEFAULT_COUNCIL_RUN_ORIGIN];
+	const expectedStem = COUNCIL_OUTPUT_STEMS[origin];
 	if (stem !== undefined && stem !== expectedStem) {
-		invalid(
-			"outputPath",
-			`expected a -${expectedStem}.md stem for a ${manifest.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN}-origin run`,
-		);
+		invalid("outputPath", `expected a -${expectedStem}.md stem for a ${origin}-origin run`);
 	}
 	if (typeof manifest.state !== "string" || !Object.hasOwn(RUN_STATES, manifest.state))
 		invalid("state", "unknown run state");
@@ -962,6 +981,9 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 		}
 		if (index > 0 && roster[index - 1]!.order >= member.order)
 			invalid(`roster[${index}].order`, "roster slots are not ordered");
+		if (member.advisor !== (origin !== "agent" && configAdvisor.reviewers)) {
+			invalid(`roster[${index}].advisor`, advisorFlagRefusal(origin, "reviewers"));
+		}
 	}
 
 	const planner = requireRecord(manifest.planner, "planner");
@@ -971,6 +993,9 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 	requireString(planner.resolvedModel, "planner.resolvedModel");
 	requireNullableString(planner.effort, "planner.effort");
 	requireBoolean(planner.advisor, "planner.advisor");
+	if (planner.advisor !== (origin !== "agent" && configAdvisor.planner)) {
+		invalid("planner.advisor", advisorFlagRefusal(origin, "planner"));
+	}
 	validateAgentIds(planner, "planner", null);
 
 	const adjudicator = requireRecord(manifest.adjudicator, "adjudicator");
@@ -990,6 +1015,11 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 	requireString(adjudicator.resolvedModel, "adjudicator.resolvedModel");
 	requireNullableString(adjudicator.effort, "adjudicator.effort");
 	requireBoolean(adjudicator.advisor, "adjudicator.advisor");
+	// A main-mode adjudicator is the live Main session: no child turns exist for an advisor to watch,
+	// so its flag is forced off exactly like an agent-origin run's.
+	if (adjudicator.advisor !== (origin !== "agent" && adjudicator.mode === "delegated" && configAdvisor.adjudicator)) {
+		invalid("adjudicator.advisor", advisorFlagRefusal(origin, "adjudicator"));
+	}
 	requireTimestamp(adjudicator.capturedAt, "adjudicator.capturedAt");
 	const adjudicatorAgentIds = validateAgentIds(adjudicator, "adjudicator", null);
 	if (adjudicator.mode === "main" && adjudicatorAgentIds !== undefined) {

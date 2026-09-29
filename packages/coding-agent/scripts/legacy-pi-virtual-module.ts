@@ -67,7 +67,8 @@ function isSafeWildcardBasename(basename: string): boolean {
 	if (!basename || basename.startsWith(".") || basename.startsWith("_")) return false;
 	if (SKIPPED_WILDCARD_BASENAMES.has(basename)) return false;
 	if (MAIN_THREAD_UNSAFE_WILDCARD_BASENAMES.has(basename)) return false;
-	return !/\.(test|spec|d|generated|bench)$/.test(basename);
+	// FORK(council): `*.fork.ts` seam modules are internal, and their dotted basenames are not valid bindings.
+	return !/\.(test|spec|d|generated|bench|fork)$/.test(basename);
 }
 
 function parseWildcardPattern(exportKey: string, sourcePattern: string): WildcardPattern | null {

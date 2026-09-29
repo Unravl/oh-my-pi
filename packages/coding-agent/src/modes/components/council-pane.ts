@@ -2,9 +2,9 @@ import * as path from "node:path";
 import { type Component, Container, matchesKey, ScrollView, visibleWidth } from "@oh-my-pi/pi-tui";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type CouncilRunState, councilStateBadgeLabel } from "../../council/state";
-import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format";
+import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format.fork";
+import { ADVISOR_MARKER } from "@oh-my-pi/pi-tui/render/render-utils.fork";
 import {
-	ADVISOR_MARKER,
 	expandKeyHint,
 	formatBadge,
 	formatStatusIcon,
@@ -19,7 +19,7 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { padToWidth } from "@oh-my-pi/pi-tui/render/utils";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { formatCostCapped } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer.fork";
 import { sharedSpinnerFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 
 /** Shared compact-HUD row ceiling used by subagents and Council. */
@@ -161,7 +161,7 @@ function metricSegments(usage: CouncilPaneUsageSnapshot): string[] {
 	if (usage.requests !== undefined) parts.push(`${formatNumber(Math.max(0, usage.requests))} req`);
 	if (usage.tokens !== undefined) parts.push(`${formatNumber(Math.max(0, usage.tokens))} tok`);
 	// Two decimals: these cells are read at a glance, and `$0.0000` reads as broken, not precise.
-	if (usage.cost !== undefined) parts.push(formatCost(usage.cost, { maxFractionDigits: 2 }));
+	if (usage.cost !== undefined) parts.push(formatCostCapped(usage.cost, 2));
 	return parts;
 }
 

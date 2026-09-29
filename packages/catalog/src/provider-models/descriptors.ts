@@ -85,6 +85,7 @@ import {
 	webModelManagerOptions,
 	zaiModelManagerOptions,
 } from "./special";
+import { FORK_MODEL_MANAGER_FACTORIES } from "./descriptors.fork";
 
 export type { KnownProvider } from "../compat/provider-ids";
 
@@ -166,6 +167,8 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManag
 	zai: config => zaiModelManagerOptions(config),
 	zenmux: config => zenmuxModelManagerOptions(config),
 	"zhipu-coding-plan": config => zhipuCodingPlanModelManagerOptions(config),
+	// FORK(inferhub): local-only providers' factories.
+	...FORK_MODEL_MANAGER_FACTORIES,
 };
 
 function isKnownProvider(id: string): id is KnownProvider {

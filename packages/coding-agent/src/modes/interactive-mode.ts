@@ -63,12 +63,7 @@ import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
 import { formatKeyHint, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { formatModelString, type ResolvedModelRoleValue } from "../config/model-resolver";
-import {
-	isSettingsInitialized,
-	Settings,
-	settings,
-} from "../config/settings";
-import type { CouncilSummaryDelivery } from "../council/coordinator";
+import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import type {
 	AutocompleteProviderFactory,
@@ -208,7 +203,6 @@ import { AttachmentChipsBand } from "@oh-my-pi/pi-tui/prompt/attachment-chips";
 import type { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
 import { ChatBlock, type ChatBlockHost } from "@oh-my-pi/pi-tui/chrome/chat-block";
 import { CodexResetFireworksController } from "@oh-my-pi/pi-tui/overlays/codex-reset-fireworks";
-import { CouncilPaneComponent } from "./components/council-pane";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
 import { EditorTopGap } from "@oh-my-pi/pi-tui/prompt/editor-top-gap";
@@ -239,7 +233,6 @@ import { writeComposerStatusCache, writeComposerWelcomeCache } from "@oh-my-pi/p
 import { BtwController } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
-import { CouncilController } from "./controllers/council-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { InputController } from "./controllers/input-controller";
@@ -368,6 +361,11 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
+// FORK(council)
+import type { CouncilSummaryDelivery } from "../council/coordinator";
+import type { CouncilPaneComponent } from "./components/council-pane";
+import { CouncilController } from "./controllers/council-controller";
+import { createCouncilPane, enterCouncilPlanMode, showCouncilHotkeys } from "./interactive-mode.fork";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -813,6 +811,7 @@ export class SubagentHudComponent implements Component {
 		this.#physicalOwner = owner;
 	}
 }
+
 const SUBAGENT_OBSERVER_UI_COALESCE_MS = 100;
 
 /** Item rows a collapsed jump list shows before the expander. */
@@ -957,7 +956,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly composer: Composer;
 	ui: TUI;
 	chatContainer: TranscriptContainer;
+	// FORK(council): Council pane and controller (interactive-mode.fork.ts).
 	councilPane: CouncilPaneComponent;
+	readonly councilController: CouncilController;
 	pendingMessagesContainer: Container;
 	judgmentBatchProgressContainer: Container;
 	statusContainer: Container;
@@ -1222,7 +1223,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #omfgController: OmfgController;
 	readonly #cleanseController: CleanseCommandController;
 	readonly #commandController: CommandController;
-	readonly #councilController: CouncilController;
 	readonly #todoCommandController: TodoCommandController;
 	readonly #liveCommandController: LiveCommandController;
 	readonly #eventController: EventController;
@@ -1271,21 +1271,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	unfocusSession(): Promise<void> {
 		return this.#focusController.unfocus();
 	}
-	hasActiveCouncil(): boolean {
-		return this.#councilController.hasActiveCouncil();
-	}
-	isCouncilAdjudicating(): boolean {
-		return this.#councilController.isCouncilAdjudicating();
-	}
-	cancelCouncilRun(): boolean {
-		return this.#councilController.cancelCouncilRun();
-	}
-	setCouncilPaneExpanded(expanded: boolean): void {
-		this.#councilController.setPaneExpanded(expanded);
-	}
-	toggleCouncilPaneExpansion(): boolean {
-		return this.#councilController.togglePaneExpanded();
-	}
 	invalidatePendingFocus(): void {
 		this.#focusController.invalidatePendingFocus();
 	}
@@ -1333,6 +1318,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	setClickHoverId(id: string | undefined): void {
 		this.composer.setHoveredClickId(id);
 	}
+
 	clearTransientSessionUi(): void {
 		this.#hideSessionInfo();
 		if (this.loadingAnimation) {
@@ -1362,16 +1348,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.lastAssistantUsage = undefined;
 		this.servedModelTracker = new ServedModelTracker();
 		this.pendingTools.clear();
-		// `/new` is the one session-identity change that never fires the switch reconciler:
-		// `AgentSession.newSession()` fires only `#sessionTransitionReconciler`, which merely quiesces
-		// Council, while `#sessionSwitchReconciler` (the hook wired to `#reconcileModeFromSession` and
-		// therefore to `CouncilController.rebindForSession`) is deliberately left unfired so `/new`
-		// cannot be dragged back into a restored plan/goal mode. Without a rebind here the controller
-		// stays bound to the retired session id while `/council` mints a coordinator under the new one:
-		// nothing subscribes and the Council area never appears. Every other TUI identity change already
-		// routes through this choke point *after* the id changed, and `rebindForSession()` early-returns
-		// when the id is unchanged, so the pre-switch callers are free no-ops.
-		this.#councilController.rebindForSession();
+		// FORK(council): `/new` never fires the switch reconciler, so rebind Council to the new session id here.
+		this.councilController.rebindForSession();
 	}
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
@@ -1501,11 +1479,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return on;
 		});
 		this.chatContainer = new TranscriptContainer();
-		this.councilPane = new CouncilPaneComponent({
-			tui: this.ui,
-			getTerminalRows: () => this.ui.terminal.rows,
-			getEditorMaxHeight: () => this.#computeEditorMaxHeight(),
-		});
+		// FORK(council)
+		this.councilPane = createCouncilPane(this.ui, () => this.#computeEditorMaxHeight());
 		this.pendingMessagesContainer = new AnchoredLiveContainer();
 		this.judgmentBatchProgressContainer = new AnchoredLiveContainer();
 		this.judgmentBatchProgressContainer.addChild(this.#judgmentBatchProgressHud);
@@ -1589,7 +1564,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#uiHelpers = new UiHelpers(this);
 		this.#btwController = new BtwController(this);
-		this.#councilController = new CouncilController(this);
+		// FORK(council)
+		this.councilController = new CouncilController(this);
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
@@ -1809,6 +1785,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setRuntimeChildren(
 			[
 				this.chatContainer,
+				// FORK(council)
 				this.councilPane,
 				this.pendingMessagesContainer,
 				this.todoContainer,
@@ -1837,7 +1814,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ transient: [this.editorContainer] },
 		);
 		this.ui.setFocus(this.editor);
-		this.#councilController.attach();
+		// FORK(council)
+		this.councilController.attach();
 		this.syncComposerShape();
 
 		this.#inputController.setupKeyHandlers();
@@ -1974,8 +1952,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		await logger.time("InteractiveMode.init:hooks", () => this.initHooksAndCustomTools());
 
 		// Restore mode from session (e.g. plan mode on resume)
-		this.session.setSessionTransitionReconciler?.(async () => {
-			await this.#councilController.quiesceForSessionTransition();
+		this.session.setSessionBeforeSwitchReconciler?.(async () => {
+			// FORK(council)
+			await this.councilController.quiesceForSessionTransition();
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
 		});
@@ -3312,7 +3291,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 			}
 		}
-		this.#uiHelpers.disposeCouncilSummaries();
+		// FORK(council)
+		this.#uiHelpers.councilCards.dispose();
 		this.chatContainer.clear();
 		// Live display collapses to the compacted transcript tail unless the
 		// user opted into the full inline history; export/resume callers choose
@@ -4169,7 +4149,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
-		this.#councilController.rebindForSession();
+		// FORK(council)
+		this.councilController.rebindForSession();
 		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
 		this.#vibeScopeSuspendedForSwitch = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
@@ -4256,23 +4237,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/**
-	 * Enter plan mode for the Council plan-approval handoff, or explain precisely why it cannot.
-	 *
-	 * Idempotent and one-way: unlike `handlePlanModeCommand` this never toggles plan mode *off*, so a
-	 * council run that finishes while the operator is already planning does not eject them. The
-	 * `plan.enabled` check is mandatory here because `#enterPlanMode` deliberately omits it — the
-	 * startup-default path wants to bypass the setting, the council handoff must respect it.
-	 */
-	async ensureCouncilPlanMode(): Promise<{ ok: true } | { ok: false; reason: string }> {
-		if (this.planModeEnabled) return { ok: true };
-		if (this.goalModeEnabled || this.goalModePaused) return { ok: false, reason: "goal mode is active" };
-		if (this.vibeModeEnabled) return { ok: false, reason: "vibe mode is active" };
-		if (!cfgPlanEnabled.get(this.settings)) {
-			return { ok: false, reason: "plan mode is disabled in settings (plan.enabled)" };
-		}
-		await this.#enterPlanMode();
-		return this.planModeEnabled ? { ok: true } : { ok: false, reason: "plan mode could not be entered" };
+	// FORK(council): plan-approval handoff (interactive-mode.fork.ts).
+	ensureCouncilPlanMode(): Promise<{ ok: true } | { ok: false; reason: string }> {
+		return enterCouncilPlanMode(this, () => this.#enterPlanMode());
 	}
 
 	async #enterPlanMode(options?: {
@@ -4643,7 +4610,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			annotationState?: PlanReviewAnnotationState;
 			onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
 			initialIndex?: number;
-			/** Pre-sanitized, width-bounded rows rendered full-width above the plan body. */
+			// FORK(council): pre-sanitized, width-bounded rows rendered full-width above the plan body.
 			header?: readonly string[];
 		},
 		extra?: { slider?: HookSelectorSlider },
@@ -4668,6 +4635,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				slider: extra?.slider,
 				externalEditorLabel: this.keybindings.getDisplayString("app.editor.external") || undefined,
 				annotationState: dialogOptions?.annotationState,
+				// FORK(council)
 				header: dialogOptions?.header,
 			},
 			{
@@ -5812,6 +5780,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.handlePlanApproval({ planFilePath, title, planExists: true });
 	}
 
+	// FORK(council): `options.header` carries the Council approval header.
 	async handlePlanApproval(details: PlanApprovalDetails, options?: { header?: readonly string[] }): Promise<void> {
 		if (!this.planModeEnabled) {
 			this.showWarning("Plan mode is not active.");
@@ -5908,6 +5877,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					else this.#planReviewAnnotationState.delete(annotationStateKey);
 				},
 				disabledIndices: keepContextDisabled ? [PLAN_KEEP_CONTEXT_OPTION_INDEX] : undefined,
+				// FORK(council)
 				header: options?.header,
 			},
 			{ slider },
@@ -6125,7 +6095,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// stopAnimation would otherwise keep an 80ms interval pinning the process.
 		stopSharedSpinnerTicker();
 		this.#liveCommandController.dispose();
-		this.#councilController.dispose();
+		// FORK(council)
+		this.councilController.dispose();
 		this.#clearJudgmentBatchProgress();
 		this.#cancelTodoAutoClearTimer();
 		this.#cancelObserverUiSyncTimer();
@@ -6558,7 +6529,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
 		this.chatContainer.dispose();
 		this.chatContainer.clear();
-		this.#councilController.notifyTranscriptReset();
+		// FORK(council)
+		this.councilController.notifyTranscriptReset();
 	}
 
 	showStatus(message: string, options?: { dim?: boolean }): void {
@@ -6825,8 +6797,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#uiHelpers.addMessageToChat(message, options);
 	}
 
+	// FORK(council): paint a summary card the Council coordinator delivered outside any render path.
 	presentCouncilSummaryDelivery(delivery: CouncilSummaryDelivery): void {
-		this.#uiHelpers.presentCouncilSummaryDelivery(delivery);
+		this.#uiHelpers.councilCards.present(this, delivery);
 	}
 
 	renderSessionContext(sessionContext: SessionContext, options?: RenderSessionContextOptions): void {
@@ -6944,6 +6917,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	handleHotkeysCommand(): void {
+		// FORK(council): add the council-pane chords row while a run is live.
+		if (this.councilController.hasActiveCouncil()) {
+			showCouncilHotkeys(this);
+			return;
+		}
 		this.#commandController.handleHotkeysCommand();
 	}
 
@@ -7205,6 +7183,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#selectorController.showGitTui(revision);
 	}
 
+	// FORK(council): `section: "council"` opens the model hub on the council roster.
 	showModelSelector(options?: { temporaryOnly?: boolean; section?: "council" }): void {
 		this.#selectorController.showModelSelector(options);
 	}

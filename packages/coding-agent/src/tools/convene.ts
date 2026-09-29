@@ -1,8 +1,9 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { councilRoleLabel } from "../config/model-roles";
+import { councilRoleLabel } from "../config/model-roles.fork";
 import { type CouncilConsultResult, runCouncilConsult } from "../council/consult";
+import type { CouncilConsultPlan } from "../council/preflight";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../council/coordinator";
 import { isCouncilTerminalState } from "../council/state";
 import { cfgCouncilAutonomous, cfgCouncilTool } from "../council/settings";
@@ -42,6 +43,17 @@ export interface ConveneToolDetails {
  */
 const COUNCIL_TOOL_PLAN_CHAR_LIMIT = 60_000;
 
+/**
+ * Aggregate cap on what one consult contributes to the caller's context.
+ *
+ * A consult reply is bounded per reviewer by `COUNCIL_CONSULT_ANSWER_CHAR_LIMIT`, but the roster
+ * itself is the multiplier: dozens of reviewers each at the cap would displace the conversation
+ * that asked the question. Unlike a plan, a consult is not durable at a single path — each
+ * reviewer's full transcript is reachable through its own `history://<agentId>` — so the
+ * truncation notice points at the per-reviewer transcripts instead of one file.
+ */
+const COUNCIL_TOOL_CONSULT_CHAR_LIMIT = 60_000;
+
 function formatUsage(usage: { requests: number; tokens: number; cost: number }): string {
 	return `${usage.requests} requests, ${usage.tokens} tokens, $${usage.cost.toFixed(4)}`;
 }
@@ -59,7 +71,17 @@ function formatConsult(result: CouncilConsultResult): string {
 	if (result.warnings.length > 0) {
 		lines.push("", "## Warnings", ...result.warnings.map(warning => `- ${sanitizeText(warning)}`));
 	}
-	return lines.join("\n");
+	const body = lines.join("\n");
+	// The roster is the multiplier a per-answer cap cannot bound: sixty reviewers at the answer cap
+	// would overwhelm the context that asked the question. A consult has no single durable artifact
+	// — the aggregate lives only here — so the notice hands back the per-reviewer transcripts
+	// instead of a `local://` path.
+	if (body.length <= COUNCIL_TOOL_CONSULT_CHAR_LIMIT) return body;
+	const transcripts = result.replies.map(reply => `history://${reply.agentId}`).join(", ");
+	return (
+		`${body.slice(0, COUNCIL_TOOL_CONSULT_CHAR_LIMIT)}\n\n` +
+		`[truncated at ${COUNCIL_TOOL_CONSULT_CHAR_LIMIT} of ${body.length} characters — full reviewer transcripts: ${transcripts}]`
+	);
 }
 
 export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolDetails> {
@@ -101,34 +123,83 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 			);
 		}
 		if (params.action === "consult") {
-			const result = await runCouncilConsult(host, params.task, {
-				signal,
-				onKickoff: plan => {
-					onUpdate?.({
-						content: [
-							{
-								type: "text",
-								text: `Consulting ${plan.members.length} council reviewers: ${plan.members
-									.map(
-										member => `${councilRoleLabel(member.role)}=${member.model.provider}/${member.model.id}`,
-									)
-									.join(", ")}.`,
-							},
-						],
-						details: { action: "consult", launched: plan.members.length },
-					});
-				},
-			});
-			return {
-				content: [{ type: "text", text: formatConsult(result) }],
-				details: {
-					action: "consult",
-					answered: result.replies.filter(reply => reply.answer !== undefined).length,
-					launched: result.replies.length,
-					warnings: result.warnings,
-					cost: result.usage.cost,
-				},
-			};
+			// Progress coalesces to a cadence, not a flood: reviewers emit frequent ticks, and the
+			// tool-result stream renders every onUpdate, so a per-tick line would outshout the task.
+			const PROGRESS_INTERVAL_MS = 2_000;
+			let lastProgressAt = 0;
+			// Kickoff details survive the whole consult in this closure, so the terminal emit — the
+			// `finally` below — can report answered/launched even on a throw path, where the tool
+			// error alone would otherwise leave the kickoff card dangling mid-flight.
+			let launched = 0;
+			let answered = 0;
+			let consultPlan: CouncilConsultPlan | undefined;
+			try {
+				const result = await runCouncilConsult(host, params.task, {
+					signal,
+					onKickoff: plan => {
+						lastProgressAt = 0;
+						consultPlan = plan;
+						launched = plan.members.length;
+						onUpdate?.({
+							content: [
+								{
+									type: "text",
+									text: `Consulting ${plan.members.length} council reviewers: ${plan.members
+										.map(
+											member =>
+												`${councilRoleLabel(member.role)}=${member.model.provider}/${member.model.id}`,
+										)
+										.join(", ")}.`,
+								},
+							],
+							details: { action: "consult", launched: plan.members.length },
+						});
+					},
+					onProgress: (index, progress) => {
+						const now = Date.now();
+						if (now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+						lastProgressAt = now;
+						const doing = progress.currentTool
+							? `${progress.currentTool}${progress.currentToolArgs ? ` ${progress.currentToolArgs}` : ""}`
+							: (progress.lastIntent ?? "working");
+						const memberRole = councilRoleLabel(consultPlan?.members[index]?.role ?? "");
+						onUpdate?.({
+							content: [
+								{
+									type: "text",
+									text: `Consult in progress: ${memberRole} ${progress.status} — ${doing.slice(0, 200)}`,
+								},
+							],
+							details: { action: "consult" },
+						});
+					},
+				});
+				answered = result.replies.filter(reply => reply.answer !== undefined).length;
+				launched = result.replies.length;
+				return {
+					content: [{ type: "text", text: formatConsult(result) }],
+					details: {
+						action: "consult",
+						answered,
+						launched,
+						warnings: result.warnings,
+						cost: result.usage.cost,
+					},
+				};
+			} finally {
+				onUpdate?.({
+					content: [
+						{
+							type: "text",
+							text:
+								answered > 0
+									? `Consult settled: ${answered} of ${launched} reviewers answered.`
+									: `Consult settled without answers (${launched} reviewer(s) launched) — the tool result carries the failure.`,
+						},
+					],
+					details: { action: "consult", answered: answered > 0 ? answered : undefined, launched },
+				});
+			}
 		}
 
 		// A full run is durable, session-scoped, and singleton: it binds a coordinator to the session,

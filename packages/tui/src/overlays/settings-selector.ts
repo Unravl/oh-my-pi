@@ -41,6 +41,7 @@ import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../thinking";
 import { getTabBarTheme } from "../chrome/shared";
 import { type ComposerPreviewStatusSource, ComposerShapePreview } from "./composer-shape-preview";
 import { getComposerShapeOptions } from "./composer-shape-registry";
+import { coerceSettingBySchema } from "./settings-selector.fork";
 import { bottomBorder, divider, row, topBorder } from "../chrome/overlay-box";
 import { PluginSettingsComponent, type PluginSettingsHost } from "./plugin-settings";
 import { getSettingDef, getSettingsForTab, type SettingDef } from "./settings-defs";
@@ -1187,6 +1188,7 @@ export class SettingsSelectorComponent implements Component {
 	 * Set a setting value, handling type conversion.
 	 */
 	#setSettingValue(path: string, value: string): void {
+		const currentValue = this.#context.settings.get(path);
 		const schemaType = getSettingDef(this.#context.settings.entries, path)?.schemaType;
 		if (path === "compaction.thresholdPercent" && value === "default") {
 			this.#context.settings.set(path, -1);
@@ -1206,13 +1208,12 @@ export class SettingsSelectorComponent implements Component {
 				parsed = this.#context.settings.validateProviderLimits(parsed);
 			}
 			this.#context.settings.set(path, parsed);
-		} else if (schemaType === "number") {
-			const numberValue = Number(value);
-			if (!Number.isFinite(numberValue)) {
-				throw new Error(`Invalid numeric value for ${path}`);
-			}
-			this.#context.settings.set(path, numberValue);
-		} else if (schemaType === "boolean") {
+		} else if (schemaType === "number" || schemaType === "boolean") {
+			// FORK(council): coerce by schema type (unset settings too); reject non-numeric input.
+			this.#context.settings.set(path, coerceSettingBySchema(path, value, schemaType));
+		} else if (typeof currentValue === "number") {
+			this.#context.settings.set(path, Number(value));
+		} else if (typeof currentValue === "boolean") {
 			this.#context.settings.set(path, value === "true");
 		} else {
 			this.#context.settings.set(path, value);

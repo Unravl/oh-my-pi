@@ -9,10 +9,10 @@ import { prompt } from "@oh-my-pi/pi-utils";
  * 3. No blank line before closing XML tag or Handlebars block
  * 4. Strip leading whitespace from top-level closing XML tags (opened at col 0) and Handlebars (lines starting with {{)
  * 5. Compact markdown tables (remove padding)
- * 6. Delete a run of 2+ blank lines entirely; a single blank line is preserved
+ * 6. Collapse 2+ blank lines to single blank line
  * 7. Trim trailing whitespace (preserve indentation)
- * 8. Trailing newline at EOF for standalone prompts; the inline council lens keeps none
- * 9. Strip markdown bold from RFC 2119 keywords and alias `MUST NOT`/`SHOULD NOT` to `NEVER`/`AVOID`
+ * 8. Trailing newline at EOF (disk only; runtime omits it)
+ * 9. Bold RFC 2119 keywords (MUST, SHOULD, MAY, etc.) in prompt content
  */
 import { Glob } from "bun";
 
@@ -21,13 +21,6 @@ const COMMIT_PROMPTS_DIR = `${import.meta.dir}/../src/commit/prompts/`;
 const AGENTIC_PROMPTS_DIR = `${import.meta.dir}/../src/commit/agentic/prompts/`;
 
 const PROMPT_DIRS = [PROMPTS_DIR, COMMIT_PROMPTS_DIR, AGENTIC_PROMPTS_DIR];
-
-/**
- * The one prompt written without a trailing newline. It is interpolated into `member-task.md` at
- * `{{lens}}`, whose template already supplies the `\n\n` separating it from the next H1. A final LF
- * here would make that a 2+ blank run, which rule 6 deletes, welding the lens onto the next heading.
- */
-const INLINE_COUNCIL_LENS_PATH = `${PROMPTS_DIR}council/lens.md`;
 
 const PROMPT_FORMAT_OPTIONS = {
 	renderPhase: "pre-render",
@@ -50,13 +43,12 @@ async function main() {
 	for (const fullPath of files) {
 		const original = await Bun.file(fullPath).text();
 		const formatted = prompt.format(original, PROMPT_FORMAT_OPTIONS);
-		const output = fullPath === INLINE_COUNCIL_LENS_PATH ? formatted : `${formatted}\n`;
 
-		if (original !== output) {
+		if (original !== `${formatted}\n`) {
 			if (check) {
 				console.log(`Would format: ${fullPath}`);
 			} else {
-				await Bun.write(fullPath, output);
+				await Bun.write(fullPath, `${formatted}\n`);
 				console.log(`Formatted: ${fullPath}`);
 			}
 			changed++;

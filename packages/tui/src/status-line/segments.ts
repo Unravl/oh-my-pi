@@ -12,8 +12,9 @@ import {
 	relativePathWithinRoot,
 } from "@oh-my-pi/pi-utils";
 import { type SymbolKey, type Theme, type ThemeColor, theme } from "../theme";
-import { ADVISOR_MARKER, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
+import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { fileHyperlink } from "../render/hyperlink";
+import { ADVISOR_MARKER } from "../render/render-utils.fork";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../theme/session-color";
 import { summarizeLoopCondition } from "./loop";
 import { formatMetric } from "../components/metric";
@@ -283,7 +284,7 @@ const modelSegment: StatusLineSegment = {
 					: statuses.includes("running")
 						? "success"
 						: "dim";
-			content += theme.fg(badgeColor, ADVISOR_MARKER);
+			content += theme.fg(badgeColor, ADVISOR_MARKER); // FORK(advisor-marker): `model++` while advised
 			// Closed eye once every advisor has finished reviewing the yielded
 			// turn — no more comments until a new primary turn starts.
 			const allYielded = advisorStats.advisors.every(a => a.yielded);

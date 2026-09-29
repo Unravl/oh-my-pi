@@ -2,9 +2,9 @@ import { visibleWidth } from "@oh-my-pi/pi-tui";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type CouncilRunState, type CouncilUsage, councilStateBadgeLabel } from "../../council/state";
 import type { CouncilDispositionTally, CouncilRoleStats, CouncilRunStats } from "../../council/stats";
-import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format";
+import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format.fork";
+import { ADVISOR_MARKER } from "@oh-my-pi/pi-tui/render/render-utils.fork";
 import {
-	ADVISOR_MARKER,
 	formatBadge,
 	formatStatusIcon,
 	previewLine,
@@ -14,10 +14,9 @@ import {
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
 } from "@oh-my-pi/pi-tui/render/render-utils";
-import { Ellipsis } from "@oh-my-pi/pi-tui";
-import { padToWidth } from "@oh-my-pi/pi-tui/render/utils";
+import { Ellipsis, padToWidth } from "@oh-my-pi/pi-tui/render";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { formatCostCapped } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer.fork";
 
 /**
  * Reviewer outcome labels that follow the accepted fraction. `accepted` is absent because that
@@ -84,7 +83,7 @@ function usageLabel(usage: CouncilUsage): string {
 		`${formatNumber(count(usage.requests))} req`,
 		`${formatNumber(count(usage.tokens))} tok`,
 		// Two decimals: these columns are read at a glance, and `$0.0000` reads as broken, not precise.
-		formatCost(usage.cost, { maxFractionDigits: 2 }),
+		formatCostCapped(usage.cost, 2),
 	].join(theme.sep.dot);
 }
 

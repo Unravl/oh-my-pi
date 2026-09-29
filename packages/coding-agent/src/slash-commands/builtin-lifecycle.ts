@@ -2,8 +2,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
-import { reset as resetCapabilities } from "../capability";
-import { getCouncilCoordinator } from "../council/coordinator";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
@@ -23,7 +21,7 @@ import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { isLowSignalTitleInput } from "../tiny/text";
 import { resolveToCwd } from "../tools/path-utils";
-import { councilMoveBlockMessage } from "./helpers/council";
+import { blockTuiMoveForCouncil, councilMoveBlock } from "./builtin-lifecycle.fork";
 import { commandConsumed, errorMessage, usage } from "./helpers/parse";
 import { handleSshAcp } from "./helpers/ssh";
 import type {
@@ -735,15 +733,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			if (runtime.session.isStreaming) return usage("Cannot move while streaming.", runtime);
-			const councilBlock = councilMoveBlockMessage(
-				getCouncilCoordinator({
-					session: runtime.session,
-					toolSession: runtime.session.getToolSession(),
-					sessionManager: runtime.sessionManager,
-					settings: runtime.settings,
-					modelRegistry: runtime.session.modelRegistry,
-				}),
-			);
+			// FORK(council): no /move while a council run is live (builtin-lifecycle.fork.ts).
+			const councilBlock = councilMoveBlock(runtime.session, runtime.sessionManager, runtime.settings);
 			if (councilBlock) return usage(councilBlock, runtime);
 			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
@@ -761,21 +752,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {
-			const ctx = runtime.ctx;
-			const councilBlock = councilMoveBlockMessage(
-				getCouncilCoordinator({
-					session: ctx.session,
-					toolSession: ctx.session.getToolSession(),
-					sessionManager: ctx.sessionManager,
-					settings: ctx.settings,
-					modelRegistry: ctx.session.modelRegistry,
-				}),
-			);
-			if (councilBlock) {
-				ctx.showError(councilBlock);
-				ctx.editor.setText("");
-				return;
-			}
+			if (blockTuiMoveForCouncil(runtime.ctx)) return; // FORK(council)
 			runtime.ctx.editor.addToHistory(command.text);
 			runtime.ctx.editor.setText("");
 			await runtime.ctx.handleMoveCommand(command.args || undefined);

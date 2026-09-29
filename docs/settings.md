@@ -407,7 +407,7 @@ Existing configs are migrated automatically when loaded. Retired backend selecto
 
 | Key                    | Type    | Default                     | Notes                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ---------------------- | ------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modelRoles`           | record  | `{}`                        | Map of role name to primary model selector. Built-in roles are listed above; custom chat roles can be introduced through assignments or `modelTags`. The default Council roster uses the separate custom role ids `council1` through `council4`, which must each be assigned here. The `tiny` role overrides the online model for lightweight background tasks (titles, memory, auto-thinking, unexpected-stop), else `@smol`. Per-role env/flags exist only for `--model`/`--smol`/`--slow`/`--plan`. |
+| `modelRoles`           | record  | `{}`                        | Map of role name to primary model selector. Built-in roles are listed above; custom chat roles can be introduced through assignments or `modelTags`. Per-role env/flags exist only for `--model`/`--smol`/`--slow`/`--plan`.                                                                                                                                                                                       |
 | `modelRoleStorage`     | enum    | `global`                    | `global` saves model-selector role assignments in the active global/profile config; `project` saves only those role assignments in `<cwd>/.omp/config.yml`. Missing project roles fall back to global roles.                                                                                                                                                                                                     |
 | `modelTags`            | record  | `{}`                        | Custom role/tag metadata; can introduce additional chat roles.                                                                                                                                                                                                                                                                                                                                                   |
 | `modelProviderOrder`   | array   | `[]`                        | Preferred provider order when a model id is ambiguous.                                                                                                                                                                                                                                                                                                                                                           |
@@ -418,62 +418,6 @@ Existing configs are migrated automatically when loaded. Retired backend selecto
 | `includeModelInPrompt` | boolean | `true`                      | Include the active model name in the system prompt.                                                                                                                                                                                                                                                                                                                                                              |
 
 See [Models](./models.md) for the `models.yml` schema and custom-provider definitions.
-
-### Council
-
-Council runs an independent, ordered model roster over a task, adjudicates the reviews, and publishes one plan to `local://council-<slug>-plan.md` when successful. It creates no file in your working tree. Configure the roster in the global settings file and assign each roster role exactly one model selector through `modelRoles`:
-
-```yaml
-modelRoles:
-  planner: anthropic/claude-opus-4-5
-  adjudicator: openai/gpt-5.5:high
-  council1: anthropic/claude-opus-4-5
-  council2: openai/gpt-5.5:high
-  council3: google/gemini-3.1-pro-preview
-  council4: xai/grok-4
-
-council:
-  members:
-    - role: council1
-      enabled: true
-      round: 1
-    - role: council2
-      enabled: true
-      round: 1
-    - role: council3
-      enabled: true
-      round: 2
-    - role: council4
-      enabled: true
-  rounds: 2
-  mirrorTranscript: true
-  advisor:
-    planner: false
-    reviewers: false
-    adjudicator: false
-```
-
-| Key                           | Type    | Default                                    | Notes                                                                                                                                                                                                                                              |
-| ----------------------------- | ------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `council.members`             | array   | `council1` through `council4`, all enabled | Global-only ordered roster of `{ role, enabled, round? }` entries. Project configuration is rejected. Every enabled, active role must resolve through `modelRoles` to one model. `planner` and `adjudicator` are reserved and cannot be roster ids. At most 64 members may be active at once. |
-| `council.rounds`              | number  | `1`                                        | Number of independent review rounds: `1` or `2`.                                                                                                                                                                                                   |
-| `council.mirrorTranscript`    | boolean | `true`                                     | Live-mirror the turns of a council child that is running alone in its phase into the main transcript. This controls only the live mirror: the blocks write no session entry and are not replayed by a durable transcript rebuild. Use `history://<agent-id>` for the child's own transcript. |
-| `council.advisor.planner`     | boolean | `false`                                    | Attach a live advisor (the `advisor` model role) to the planner. Its tools are clamped to the planner's read-only allowlist and its spend is billed to the planner.                                                                                 |
-| `council.advisor.reviewers`   | boolean | `false`                                    | Same, for every reviewer.                                                                                                                                                                                                                          |
-| `council.advisor.adjudicator` | boolean | `false`                                    | Same, for a delegated adjudicator only. A main-session adjudicator follows the global `advisor.enabled`.                                                                                                                                           |
-| `council.tool`                | boolean | `true`                                     | Expose the agent-callable `convene` tool. `consult` asks every active reviewer one question in parallel; `plan` runs a full adjudicated council and returns the plan as a brief that never enters plan review. Both spend on every configured role. See [Tools › convene](./tools/convene.md). |
-
-A member's optional `round` pins it to that review round; omitting it runs the member in every configured round. A member pinned above `council.rounds` is kept in the roster and shown in the Model Hub, but it never runs, is never credential-checked, and never marks a run degraded. Every configured round must have at least one enabled member, or the run refuses before spend.
-
-`modelRoles.planner` and `modelRoles.adjudicator` are the two council leads. An unassigned `planner` falls back to the `slow` model role; an unassigned `adjudicator` keeps adjudication in your main session, which is the historical behaviour for both. An agent-convened run is the one exception: it cannot adjudicate in your session without deadlocking against its own tool call, so an unassigned `adjudicator` there falls back to the planner's resolved model and warns.
-
-The Model Hub **Roles** view includes a **Roles & Council** section for assigning the two lead models, assigning each member's model, enabling or disabling members, changing their order, setting a member's round with `r`, toggling the three advisors, and editing the roster. `/council config` opens that section.
-
-`/council <task>` starts a run, `/council status`, `/council cancel`, and `/council resume [run-id]` manage it, and `/council config` opens the roster editor. A run dispatches immediately without a confirmation step, and any unavailable enabled member blocks the whole dispatch before model spend rather than silently shrinking the roster.
-
-A successful run publishes exactly one plan, at `local://council-<slug>-plan.md`, and creates nothing in your working tree. The slug is derived deterministically from the task text (a word-aligned 48-character slug), not from a title model.
-
-See [Council](./council.md) for the run lifecycle, the twelve run states, dispatch refusals, the 64-active-reviewer limit, reviewer confinement, durable artifacts and resume rules, the legacy `outputPath` compatibility caveat, adjudication modes, HUD controls, and ACP/RPC behaviour.
 
 ### Advisor
 
@@ -812,7 +756,6 @@ terminal:
 images:
   autoResize: true
   blockImages: false
-  describeMode: auto # auto, always, off
 tui:
   hyperlinks: auto # off, auto, always
 ```
@@ -832,7 +775,6 @@ tui:
 | `terminal.showImages`       | boolean | `true`           | Render images inline (when the terminal supports it).                     |
 | `images.autoResize`         | boolean | `true`           | Resize large images for model compatibility.                              |
 | `images.blockImages`        | boolean | `false`          | Never send images to providers.                                           |
-| `images.describeMode`       | enum    | `auto`           | `auto`, `always`, `off`. Describe attached images via the vision role.    |
 | `tui.hyperlinks`            | enum    | `auto`           | `off`, `auto`, `always`.                                                  |
 | `tui.mouse`                 | boolean | `false`          | Capture mouse clicks in the main session so live subagent cards and HUD rows focus on click, with a hover highlight on the target. Native text selection becomes Shift+drag and wheel scroll becomes Shift+wheel while on. |
 | `display.pinnedAgents`      | enum    | `collapsed`      | Pinned live-agent jump list above the editor: `off` hides it, `collapsed` shows a few rows with an expander, `full` lists all. |

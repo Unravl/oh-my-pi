@@ -45,6 +45,7 @@ export class RpcOutputWriter {
 		}
 	}
 
+	// FORK(council): held `/council` RPC responses flush through this before their tracked operation settles.
 	/** Resolve once every frame written so far has reached the sink, without closing. */
 	async drain(): Promise<void> {
 		if (this.#failure) throw this.#failure;

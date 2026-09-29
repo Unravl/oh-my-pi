@@ -44,7 +44,7 @@ This is a **brief for you**, not a plan for the user. It is deliberately exclude
 ## Both actions
 
 - **Read-only reviewers.** Every child gets `read`, `grep`, `glob`, `lsp`, `ast_grep` and nothing else. A finding needing a test run or a build is unverified by construction.
-- **Advisors.** A `consult` never attaches one: the `advisor` role is a single shared model, and watching every reviewer with it would correlate the answers you convened them to keep independent. A `plan` follows the operator's `council.advisor.*` toggles, because it reconciles into one artifact regardless.
+- **Advisors.** An agent-convened run attaches NO advisor to any child — not the planner, not a reviewer, not the adjudicator — whatever `council.advisor.*` says. The `advisor` role is a single shared model, and watching several council children with it would correlate the outputs you convened them to keep independent. The toggles keep applying in full to `/council`.
 - **Blocking.** Your turn is held until the run settles. Do not launch one to "check on it later".
 - **Configuration refusals are the operator's to fix.** An unassigned roster slot or missing credential refuses before spending anything; report the message rather than retrying.
 - **Cancellable.** `Esc` cancels a live `plan` run.

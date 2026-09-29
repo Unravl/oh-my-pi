@@ -66,7 +66,7 @@ export function isUserQueuedMessage(message: AgentMessage): boolean {
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 
-/** Hidden companion carrying vision-role descriptions of attached images. */
+/** Hidden companion carrying vision descriptions for a text-only model. */
 export const IMAGE_ATTACHMENT_DESCRIPTION_TYPE = "image-attachment-description";
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */

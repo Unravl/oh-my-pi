@@ -1,34 +1,14 @@
 import { type Component } from "../tui";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { Disclosure } from "../components/disclosure";
 import { visibleWidth } from "../utils";
+import { advisorCardSources } from "./advisor-message.fork";
 import type { AdvisorMessageDetails, AdvisorNote, AdvisorSeverity } from "./messages";
-import { formatBadge, replaceTabs, type ToolUIColor, truncateMiddleToWidth, wrapTextWithAnsi } from "../render/render-utils";
+import { formatBadge, replaceTabs, type ToolUIColor, wrapTextWithAnsi } from "../render/render-utils";
 import { Ellipsis, truncateToWidth } from "../render";
 import type { Theme } from "../theme";
 
 const COLLAPSED_NOTES = 3;
 const NOTE_LINE_WIDTH = 110;
-
-/**
- * Roster names come from project-level `WATCHDOG.yml` (untrusted repo input) and
- * are now promoted into the card title, where `truncateMiddleToWidth` requires
- * plain single-line text.
- */
-function sanitizeSourceLabel(text: string): string {
-	return replaceTabs(sanitizeText(text)).replace(/\s+/g, " ").trim();
-}
-
-/** Roster name of a note, or undefined for the implicit "default" advisor. */
-function noteName(note: AdvisorNote): string | undefined {
-	const name = note.advisor ? sanitizeSourceLabel(note.advisor) : "";
-	return name.length > 0 && name !== "default" ? name : undefined;
-}
-
-function noteModel(note: AdvisorNote): string | undefined {
-	const model = note.model ? sanitizeSourceLabel(note.model) : "";
-	return model.length > 0 ? model : undefined;
-}
 
 function wrapVarying(text: string, w1: number, w2: number): string[] {
 	if (text.length === 0) return [];
@@ -57,17 +37,14 @@ function severityColor(severity: AdvisorSeverity | undefined): ToolUIColor {
 	}
 }
 
-/** Always-visible header tag: `Advisor <source> [· <n> notes · <k> blockers]`. */
+/** Always-visible header tag: `Advisor <n> notes [· <k> blockers]`. */
 class AdvisorHeader implements Component {
 	readonly #meta: readonly string[];
-	/** Best-first source labels (advisor name + model); the last is clipped when nothing fits. */
-	readonly #sourceCandidates: readonly string[];
 	readonly #uiTheme: Theme;
 	#cache: { width: number; lines: readonly string[] } | undefined;
 
-	constructor(meta: readonly string[], sourceCandidates: readonly string[], uiTheme: Theme) {
+	constructor(meta: readonly string[], uiTheme: Theme) {
 		this.#meta = meta;
-		this.#sourceCandidates = sourceCandidates;
 		this.#uiTheme = uiTheme;
 	}
 
@@ -80,28 +57,9 @@ class AdvisorHeader implements Component {
 		if (this.#cache?.width === width) return this.#cache.lines;
 		const uiTheme = this.#uiTheme;
 		const tag = uiTheme.fg("customMessageLabel", uiTheme.bold(`${uiTheme.status.info} Advisor`));
-		const metaText = this.#meta.join(uiTheme.sep.dot);
-		// `tag SPACE source [dot meta]`. Reserve the model before the roster name
-		// and before `meta`, so the final per-line truncate can never undo it.
-		const budgetWithMeta = width - visibleWidth(tag) - 1 - visibleWidth(metaText) - visibleWidth(uiTheme.sep.dot);
-		const budgetWithoutMeta = width - visibleWidth(tag) - 1;
-		let source = this.#sourceCandidates.find(c => visibleWidth(c) <= budgetWithMeta) ?? "";
-		let showMeta = true;
-		if (source.length === 0 && this.#sourceCandidates.length > 0) {
-			showMeta = false;
-			source =
-				this.#sourceCandidates.find(c => visibleWidth(c) <= budgetWithoutMeta) ??
-				truncateMiddleToWidth(
-					this.#sourceCandidates[this.#sourceCandidates.length - 1],
-					Math.max(0, budgetWithoutMeta),
-				);
-		}
-		const head = source.length > 0 ? `${tag} ${uiTheme.fg("muted", source)}` : tag;
-		const tail =
-			showMeta && metaText.length > 0
-				? `${source.length > 0 ? uiTheme.fg("dim", uiTheme.sep.dot) : " "}${uiTheme.fg("dim", metaText)}`
-				: "";
-		const lines = [truncateToWidth(`${head}${tail}`, width, Ellipsis.Unicode)];
+		const lines = [
+			truncateToWidth(`${tag} ${uiTheme.fg("dim", this.#meta.join(uiTheme.sep.dot))}`, width, Ellipsis.Unicode),
+		];
 		this.#cache = { width, lines };
 		return lines;
 	}
@@ -111,20 +69,12 @@ class AdvisorHeader implements Component {
 class AdvisorNotes implements Component {
 	readonly #entries: readonly AdvisorNote[];
 	readonly #hidden: number;
-	/** Per-entry source labels for mixed batches; undefined entries render unlabeled. */
-	readonly #labels: readonly (string | undefined)[];
 	readonly #uiTheme: Theme;
 	#cache: { width: number; lines: readonly string[] } | undefined;
 
-	constructor(
-		entries: readonly AdvisorNote[],
-		hidden: number,
-		uiTheme: Theme,
-		labels: readonly (string | undefined)[] = [],
-	) {
+	constructor(entries: readonly AdvisorNote[], hidden: number, uiTheme: Theme) {
 		this.#entries = entries;
 		this.#hidden = hidden;
-		this.#labels = labels;
 		this.#uiTheme = uiTheme;
 	}
 
@@ -136,9 +86,7 @@ class AdvisorNotes implements Component {
 		width = Math.max(1, width);
 		if (this.#cache?.width === width) return this.#cache.lines;
 		const lines: string[] = [];
-		this.#entries.forEach((entry, index) =>
-			lines.push(...renderAdvisorNote(entry, width, this.#uiTheme, this.#labels[index])),
-		);
+		for (const entry of this.#entries) lines.push(...renderAdvisorNote(entry, width, this.#uiTheme));
 		if (this.#hidden > 0) {
 			const uiTheme = this.#uiTheme;
 			const rail = uiTheme.fg("dim", uiTheme.symbol("advisor.rail"));
@@ -152,16 +100,12 @@ class AdvisorNotes implements Component {
 }
 
 /** Wrapped, truncated rail rows for a single note; shared by both branches. */
-function renderAdvisorNote(
-	entry: AdvisorNote,
-	width: number,
-	uiTheme: Theme,
-	label: string | undefined,
-): string[] {
+function renderAdvisorNote(entry: AdvisorNote, width: number, uiTheme: Theme): string[] {
 	const badge = entry.severity ? `${formatBadge(entry.severity, severityColor(entry.severity), uiTheme)} ` : "";
-	// Mixed batches label each note to tell its sources apart; homogeneous
-	// batches are attributed in the card title instead.
-	const who = label ? `${uiTheme.fg("dim", `[${label}]`)} ` : "";
+	// Multi-advisor: attribute the note to its source. The implicit
+	// single ("default") advisor renders unlabeled, as before.
+	const who =
+		entry.advisor && entry.advisor !== "default" ? `${uiTheme.fg("dim", `[${replaceTabs(entry.advisor)}]`)} ` : "";
 	const railGlyph = uiTheme.symbol("advisor.rail");
 	const rail = uiTheme.fg(severityColor(entry.severity), railGlyph);
 	const quoteWidth = visibleWidth(`  ${railGlyph} `);
@@ -204,29 +148,13 @@ export function createAdvisorMessageCard(
 	const meta: string[] = [`${notes.length} ${notes.length === 1 ? "note" : "notes"}`];
 	if (blockers > 0) meta.push(uiTheme.fg("error", `${blockers} blocker${blockers === 1 ? "" : "s"}`));
 
-	// A source is the (name, model) pair, and an absent half counts: a named note
-	// batched with an unlabeled or legacy one is two sources, not one.
-	const names = notes.map(noteName);
-	const models = notes.map(noteModel);
-	const distinctSources = new Set(notes.map((_, i) => `${names[i] ?? ""}\u0000${models[i] ?? ""}`));
-	const mixed = distinctSources.size > 1;
-	// Mixed cards keep a per-note label because one header cannot always fit every
-	// selector. Computed over the whole batch so a hidden note from a second
-	// advisor still marks the visible ones; `shown` is a prefix of `notes`.
-	const noteLabels = notes.map((_, i) => (mixed ? (names[i] ?? models[i]) : undefined));
-	const distinctModels = [...new Set(models.filter((m): m is string => m !== undefined))];
-	// Best first; the last entry is the one that gets clipped if nothing fits.
-	const sourceCandidates: string[] = mixed
-		? [distinctModels.join(uiTheme.sep.dot), `${distinctSources.size} advisors`].filter(c => c.length > 0)
-		: [names[0] && models[0] ? `${names[0]}${uiTheme.sep.dot}${models[0]}` : "", models[0] ?? names[0] ?? ""].filter(
-				c => c.length > 0,
-			);
-
 	const shown = notes.slice(0, COLLAPSED_NOTES);
+	// FORK(advisor-source): the title names the note source; only mixed batches label each note.
+	const sources = advisorCardSources(notes, meta, uiTheme);
 	const disclosure = new Disclosure({
-		summary: new AdvisorHeader(meta, sourceCandidates, uiTheme),
-		collapsedBody: () => new AdvisorNotes(shown, notes.length - shown.length, uiTheme, noteLabels),
-		body: () => new AdvisorNotes(notes, 0, uiTheme, noteLabels),
+		summary: sources.header ?? new AdvisorHeader(meta, uiTheme),
+		collapsedBody: () => new AdvisorNotes(sources.notes.slice(0, shown.length), notes.length - shown.length, uiTheme),
+		body: () => new AdvisorNotes(sources.notes, 0, uiTheme),
 		expanded: getExpanded(),
 		paddingX: 1,
 	});

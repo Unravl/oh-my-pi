@@ -1,0 +1,15 @@
+// FORK(anthropic-thinking): local-only model-lineage rule for "anthropic".
+//
+// First-party discovery (`/v1/models`) reports no reasoning capability and
+// no models.dev reference exists for a freshly released id (e.g.
+// claude-sonnet-5-5), so the row lands with `reasoning: false` and no
+// thinking config. Every 4.7+ Claude is adaptive-thinking; repair the
+// neutral default so the reviewed ladder in `anthropic.kdl` applies.
+
+class "anthropic" {
+	on "anthropic" {
+		revision ">=4.7 <45.1" {
+			thinking-upgrade-neutral #true
+		}
+	}
+}

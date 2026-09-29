@@ -35,7 +35,6 @@ const POLICY = {
 	applyChanges: true,
 	enableLsp: false,
 	enableIrc: true,
-	restrictToolNames: false,
 } satisfies EffectiveSubagentPolicy;
 
 const managers = new Set<AsyncJobManager>();

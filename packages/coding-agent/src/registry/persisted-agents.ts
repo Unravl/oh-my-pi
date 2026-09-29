@@ -30,6 +30,7 @@ const MAX_ADVISOR_HISTORY_LINES = 200_000;
 
 interface PersistedAgentMetadata {
 	activity?: string;
+	// FORK(council): transcript-only capability persisted in session_init.
 	inspectOnly?: boolean;
 	createdAt?: number;
 	lastActivity?: number;
@@ -311,6 +312,7 @@ async function readPersistedAgentMetadata(
 	const artifactFiles = Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
 	let createdAt: number | undefined;
 	let activity: string | undefined;
+	// FORK(council): transcript-only capability persisted in session_init.
 	let inspectOnly: boolean | undefined;
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
@@ -342,6 +344,7 @@ async function readPersistedAgentMetadata(
 				if (record.type !== "session_init") return;
 				hasSessionInit = true;
 				createdAt ??= timestampOf(record.timestamp);
+				// FORK(council): transcript-only capability persisted in session_init.
 				if (typeof record.inspectOnly === "boolean") inspectOnly = record.inspectOnly;
 				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
 				const inferred = typeof record.systemPrompt === "string" ? inferBundledAgent(record.systemPrompt) : {};
@@ -373,6 +376,7 @@ async function readPersistedAgentMetadata(
 	if (statResult.error !== undefined) throw statResult.error;
 	const file = statResult.file;
 	return {
+		// FORK(council): transcript-only capability persisted in session_init.
 		inspectOnly,
 		activity,
 		createdAt: createdAt ?? file?.birthtimeMs,
@@ -799,6 +803,7 @@ async function registerPersistedSubagentsFromDir(
 					displayName: id,
 					kind: "sub" as const,
 					parentId: parentId ?? MAIN_AGENT_ID,
+					// FORK(council): transcript-only capability persisted in session_init.
 					inspectOnly: metadata.inspectOnly,
 					session: null,
 					sessionFile,

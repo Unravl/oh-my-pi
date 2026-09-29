@@ -1,0 +1,42 @@
+/**
+ * Local-fork tool registry extensions for `./index`: the `convene` council tool, the
+ * council fields on {@link ToolSession}, and the `xd://council` transcript renderer.
+ */
+import { toolRenderers } from "@oh-my-pi/pi-tui/tools";
+import { setXdevRendererLookup } from "@oh-my-pi/pi-tui/tools/xdev";
+import type { CouncilCoordinatorHost } from "../council/coordinator";
+import { cfgCouncilTool } from "../council/settings";
+import type { ToolSession } from "./index";
+import { COUNCIL_DEVICE_NAME, type CouncilAdjudicationHandler, councilRenderer } from "./resolve.fork";
+
+declare module "./index" {
+	interface ToolSession {
+		/** Peek the adjudication handler installed by the active council run. */
+		peekCouncilHandler?(): CouncilAdjudicationHandler | undefined;
+		/** Register or clear the active council run's adjudication handler. */
+		setCouncilHandler?(handler: CouncilAdjudicationHandler | null): void;
+		/**
+		 * Live surfaces the `convene` tool needs and a ToolSession cannot supply on its own: the owning
+		 * `AgentSession` and its full `SessionManager`. Absent before the session finishes constructing,
+		 * and in any host that never builds one.
+		 */
+		getCouncilHost?(): CouncilCoordinatorHost | undefined;
+	}
+}
+
+export { ConveneTool } from "./convene";
+
+/**
+ * Availability of the `convene` tool in the built-in tool plan. It is advertised to subagents too: a
+ * child may `consult` the reviewers even though `plan` refuses below the main session. A restricted
+ * council child never gets it — its own five-tool slate omits `convene`, which is what stops a
+ * reviewer convening the council that spawned it.
+ */
+export function isConveneToolAllowed(session: ToolSession): boolean {
+	return cfgCouncilTool.get(session.settings) && session.restrictToolNames !== true;
+}
+
+// The council adjudication device (`xd://council`) renders through a renderer that lives here, not in
+// @oh-my-pi/pi-tui. Chain it onto the tui renderer registry after that module has installed its own
+// lookup — importing `toolRenderers` guarantees the tui module (and its lookup) evaluated first.
+setXdevRendererLookup(name => (name === COUNCIL_DEVICE_NAME ? councilRenderer : toolRenderers[name]));

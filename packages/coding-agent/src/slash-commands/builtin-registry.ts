@@ -10,8 +10,8 @@ import {
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
-import { BUILTIN_COUNCIL_SLASH_COMMANDS } from "./builtin-council";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
+import { BUILTIN_COUNCIL_SLASH_COMMANDS, tuiCouncilRuntime, withStaticInlineHint } from "./builtin-registry.fork";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
@@ -45,7 +45,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
-	...BUILTIN_COUNCIL_SLASH_COMMANDS,
+	...BUILTIN_COUNCIL_SLASH_COMMANDS, // FORK(council)
 ];
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
@@ -82,14 +82,8 @@ function materializeTuiBuiltinSlashCommand(
 			cmd.name === "mcp" && runtime
 				? buildMcpArgumentCompletions(cmd.subcommands, runtime)
 				: buildArgumentCompletions(cmd.subcommands);
-		// A command may carry both: the subcommand hint owns every prefix that names a subcommand and
-		// returns `null` for the empty/no-match case, which is exactly where a bare-argument command
-		// like `/council <task>` needs its static hint. Composition, not preference.
-		const subcommandHint = buildSubcommandInlineHint(cmd.subcommands);
-		const staticHint = cmd.inlineHint ? buildStaticInlineHint(cmd.inlineHint) : undefined;
-		materialized.getInlineHint = staticHint
-			? argumentText => subcommandHint(argumentText) ?? staticHint(argumentText)
-			: subcommandHint;
+		// FORK(council): subcommands plus a static bare-argument hint (`/council <task>`).
+		materialized.getInlineHint = withStaticInlineHint(buildSubcommandInlineHint(cmd.subcommands), cmd.inlineHint);
 	} else if (cmd.name === "move") {
 		materialized.getArgumentCompletions = buildDirectoryArgumentCompletions();
 		if (cmd.inlineHint) materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
@@ -173,10 +167,7 @@ export async function executeBuiltinSlashCommand(
 			},
 			refreshCommands: () => ctx.refreshSlashCommandState(),
 			reloadPlugins: () => reloadTuiPluginState(ctx),
-			openCouncilConfig: () => ctx.showModelSelector({ section: "council" }),
-			holdTurn: task => {
-				void task.catch(() => undefined);
-			},
+			...tuiCouncilRuntime(ctx), // FORK(council)
 		};
 		const result = await command.handle(parsed, adapted);
 		ctx.editor.setText("");

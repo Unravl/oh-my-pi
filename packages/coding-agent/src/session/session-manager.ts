@@ -93,6 +93,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { prepareEntryForPersistence } from "./session-persistence";
+import { pickForkSessionInit } from "./session-manager.fork";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
@@ -2889,13 +2890,10 @@ export class SessionManager {
 		agent?: string;
 		modelRole?: string;
 		resolvedModel?: string;
-		authFallbackUsed?: boolean;
 		readOnly?: boolean;
-		inspectOnly?: boolean;
 		outputSchema?: unknown;
 		outputSchemaMode?: StructuredSubagentSchemaMode;
 		restrictToolNames?: boolean;
-		pinModel?: boolean;
 		spawns?: string;
 		readSummarize?: boolean;
 		advisor?: string;
@@ -3733,13 +3731,10 @@ export interface PersistedSessionInit {
 	agent?: string;
 	modelRole?: string;
 	resolvedModel?: string;
-	authFallbackUsed?: boolean;
 	readOnly?: boolean;
-	inspectOnly?: boolean;
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	restrictToolNames?: boolean;
-	pinModel?: boolean;
 	spawns?: string;
 	readSummarize?: boolean;
 	advisor?: string;
@@ -3762,18 +3757,17 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			agent: entry.agent,
 			modelRole: entry.modelRole,
 			resolvedModel: entry.resolvedModel,
-			authFallbackUsed: entry.authFallbackUsed,
 			readOnly: entry.readOnly,
-			inspectOnly: entry.inspectOnly,
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
-			pinModel: entry.pinModel,
 			readSummarize: entry.readSummarize,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
+			// FORK(council): auth-fallback, inspect-only, and model-pin revival contract.
+			...pickForkSessionInit(entry),
 		};
 	}
 	return init;

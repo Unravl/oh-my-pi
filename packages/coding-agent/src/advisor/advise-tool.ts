@@ -29,17 +29,6 @@ export interface AdviseDetails {
 	advisor?: string;
 }
 
-declare module "@oh-my-pi/pi-tui/chat/messages" {
-	interface AdvisorNote {
-		/**
-		 * Display selector of the model that produced this note
-		 * (`provider/id[@upstream][:effort]`). Display-only: never serialized into
-		 * the agent-facing `<advisory>` bytes.
-		 */
-		model?: string;
-	}
-}
-
 /**
  * Behavioral framing for the watched agent — advice, not orders. Carried as a
  * tag attribute (rather than a prose header) so the rendered agent-facing output

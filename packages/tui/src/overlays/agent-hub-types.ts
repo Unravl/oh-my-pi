@@ -38,8 +38,7 @@ export interface AgentRecordLike {
 	kind: "main" | "sub" | "advisor";
 	parentId?: string;
 	status: AgentStatus;
-	/** Transcript-only record (persisted agent with no live session); its viewer is read-only. */
-	inspectOnly?: boolean;
+	inspectOnly?: boolean; // FORK(council): transcript-only record; its hub/viewer entry is read-only
 	session: AgentHubSession | null;
 	sessionFile: string | null;
 	createdAt: number;

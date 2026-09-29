@@ -15,6 +15,7 @@ import type { RenderResultOptions } from "./renderer";
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "./wait";
 import type { IrcDeliveryReceipt } from "./irc";
 import type { DaemonSnapshot } from "./daemon";
+import { ircAwaitedReplyLines, ircRecipientTarget } from "./proc-render.fork";
 import { styleTerminalRow } from "./terminal-output";
 import { card, type CardToolResult as ToolResult, firstText, safe } from "./result-card";
 
@@ -64,7 +65,7 @@ export function renderAgentWrite(
 	theme: Theme,
 ): Component {
 	return card((width, expanded) => {
-		const recipient = safe(details?.to || to || "…");
+		const recipient = safe(details?.to || ircRecipientTarget(to) || "…"); // FORK(irc): hide `?await=true`
 		const title = `IRC ${theme.nav.selected} ${recipient}`;
 		const receipts = details?.receipts ?? [];
 		const delivered = receipts.filter(receipt => receipt.outcome !== "failed").length;
@@ -90,6 +91,9 @@ export function renderAgentWrite(
 		const lines = [header, ...preview(body, expanded, theme)];
 		if (result && receipts.length === 0)
 			lines.push(theme.fg("muted", firstText(result) || "No live peers to broadcast to."));
+		// FORK(irc): awaited agent:// sends show the consumed reply inline.
+		const ircReply = (text: string) => preview(text, expanded, theme, "toolOutput");
+		lines.push(...ircAwaitedReplyLines(result, details, delivered, ircReply, theme));
 		if (receipts.length > 1 || failed > 0) {
 			lines.push(
 				...renderTreeList(

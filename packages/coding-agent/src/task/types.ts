@@ -236,20 +236,3 @@ export interface AgentDefinition {
 	source: AgentSource;
 	filePath?: string;
 }
-declare module "@oh-my-pi/pi-tui/tools/task" {
-	interface AgentProgress {
-		/** True when initial credential resolution substituted the authenticated parent model. */
-		authFallbackUsed?: boolean;
-	}
-
-	interface SingleResult {
-		/** True when initial credential resolution substituted the authenticated parent model. */
-		authFallbackUsed?: boolean;
-		/**
-		 * Spend of the live advisor attached to this child, when one was attached. Reported apart from
-		 * `usage` because the advisor runs its own model on its own ledger; a caller that pre-named
-		 * the advisor model folds this into the same role bucket so the totals stay reconciled.
-		 */
-		advisorUsage?: { requests: number; tokens: number; cost: number };
-	}
-}

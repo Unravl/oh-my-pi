@@ -65,7 +65,7 @@ async function readInstructionFile(
 	candidate: string,
 	remainingBytes: number,
 	byteLimit: number,
-): Promise<{ path: string; content: string }> {
+): Promise<{ path: string; content: string; depth: number }> {
 	let canonical: string;
 	let expectedDevice = -1;
 	let expectedInode = -1;
@@ -140,7 +140,10 @@ async function readInstructionFile(
 		}
 		try {
 			const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, offset));
-			return { path: canonical, content };
+			// Same weight the snapshot ordering computes at sort time: without it, a downstream dedupe
+			// that sorts on `depth ?? Infinity` treats this entry as least-authoritative instead of
+			// preserving the module's shallow→deep ordering.
+			return { path: canonical, content, depth: instructionOrderDepth(repoRoot, canonical) };
 		} catch (error) {
 			throw new CouncilInstructionSnapshotError(
 				`Council instruction file ${JSON.stringify(candidate)} is not valid UTF-8: ${error instanceof Error ? error.message : String(error)}`,

@@ -103,6 +103,7 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackSelector,
 } from "./retry-fallback-chains";
+import { formatAdvisorModelLabel } from "./session-advisors.fork";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -243,24 +244,12 @@ export interface PerAdvisorStat {
 	name: string;
 	status: AdvisorRuntimeStatus;
 	model?: Model;
-	/** Live clamped thinking effort, so two advisors on one model stay distinct. */
-	effort?: ThinkingLevel;
 	contextWindow: number;
 	contextTokens: number;
 	tokens: AdvisorStats["tokens"];
 	cost: number;
 	messages: AdvisorStats["messages"];
 	sessionId?: string;
-}
-
-/**
- * Display selector for one advisor: routed `provider/id[@upstream]` plus
- * `:<effort>` when the model exposes a controllable effort. Routed instances
- * stay distinct (`#advisorRuntimeSignature` already treats them as different
- * advisors), so a plain `formatModelString` would wrongly collapse them.
- */
-export function formatAdvisorModelLabel(model: Model, effort: ThinkingLevel | undefined): string {
-	return formatRetryFallbackSelector(model, effort);
 }
 
 interface AdvisorRetryFallbackState {
@@ -1458,8 +1447,7 @@ export class SessionAdvisors {
 		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
-		// Read the LIVE model/effort, not the build-time descriptor: `#setAdvisorModel`
-		// swaps both on retry-fallback, and a note must name the model that raised it.
+		// FORK(advisor-marker): name the LIVE model/effort (retry-fallback swaps both) on the note.
 		const model = formatAdvisorModelLabel(advisor.agent.state.model, advisor.thinkingLevel);
 		const interrupting = isInterruptingSeverity(severity);
 		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
@@ -2560,6 +2548,7 @@ export class SessionAdvisors {
 					? "error"
 					: "running",
 			model,
+			// FORK(advisor-marker): live effort for the advisor model label.
 			effort: advisor.thinkingLevel,
 			contextWindow: model.contextWindow ?? 0,
 			contextTokens,
@@ -2596,6 +2585,7 @@ export class SessionAdvisors {
 			if (s.tokens.cacheWrite > 0) spendParts.push(`${s.tokens.cacheWrite.toLocaleString()} cache write`);
 			const spendLine = `Spend: ${spendParts.join(", ")}, $${stats.cost.toFixed(4)}`;
 			if (!s.model || s.status !== "running") return `Advisor "${s.name}" is ${s.status.replace("_", " ")}.`;
+			// FORK(advisor-marker): advisor model labels carry routing and effort.
 			return `Advisor is enabled (${formatAdvisorModelLabel(s.model, s.effort)}). ${contextLine}. ${spendLine}.`;
 		}
 		const lines = [`Advisors enabled (${stats.advisors.length}):`];
@@ -2604,6 +2594,7 @@ export class SessionAdvisors {
 				s.contextWindow > 0
 					? `${s.contextTokens.toLocaleString()} / ${s.contextWindow.toLocaleString()} (${Math.round((s.contextTokens / s.contextWindow) * 100)}%)`
 					: `${s.contextTokens.toLocaleString()}`;
+			// FORK(advisor-marker): advisor model labels carry routing and effort.
 			lines.push(
 				`  • ${s.name}${s.model && s.status === "running" ? ` (${formatAdvisorModelLabel(s.model, s.effort)})` : ` [${s.status}]`} — context ${ctx} tokens, $${s.cost.toFixed(4)}`,
 			);
@@ -2658,6 +2649,7 @@ export class SessionAdvisors {
 						tools: a.agent.state.tools,
 					});
 		if (this.#advisors.length === 1) return dump(this.#advisors[0]);
+		// FORK(advisor-marker): advisor model labels carry routing and effort.
 		return this.#advisors
 			.map(
 				a =>

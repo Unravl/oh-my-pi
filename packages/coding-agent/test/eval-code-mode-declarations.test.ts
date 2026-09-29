@@ -187,7 +187,7 @@ test("EvalTool advertises bridged tool declarations only while Code Mode is acti
 		hasUI: false,
 		getSessionFile: () => null,
 		settings: Settings.isolated(),
-		toolRegistry: new Map<string, { name: string; parameters: object }>([["read", read]]),
+		toolRegistry: new Map([["read", read]]),
 		getEvalBridgeToolNames: () => ["eval", "read"],
 		getEvalPreludes: () => [prelude],
 	};

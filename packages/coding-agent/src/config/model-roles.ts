@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { isValidThemeColor } from "@oh-my-pi/pi-tui/theme";
 import type { Settings } from "./settings";
+import { councilSlotLabel } from "./model-roles.fork";
 
 import { cfgCycleOrder, cfgModelTags } from "./model-settings";
 
@@ -27,41 +28,6 @@ export const DEFAULT_MODEL_ROLE_ALIAS = "*";
 /** Format a model role as its canonical selector. */
 export function formatModelRoleAlias(role: string): string {
 	return `${MODEL_ROLE_ALIAS_PREFIX}${role}`;
-}
-
-/**
- * `Reviewer N` for a positional council roster slot id (`council1`…), `undefined` for any other
- * role. The durable role id stays `councilN` (it keys `modelRoles`, `council.members`, and the
- * `@councilN` selector), so this is the one place that turns it into the name every surface shows.
- */
-export function councilSlotLabel(role: string): string | undefined {
-	const slot = /^council(\d+)$/.exec(role);
-	return slot ? `Reviewer ${slot[1]}` : undefined;
-}
-
-/**
- * Display name for any Council role: `Reviewer N` for a positional roster slot, `Planner` and
- * `Adjudicator` for the two leads, and a humanized form of any custom id (`judge2` reads as
- * `Judge 2`, `deep_dive` as `Deep Dive`) so it sits beside the leads without looking like a raw
- * setting value.
- *
- * `modelTags` is deliberately not consulted. A manifest snapshots the durable role *id*, never the
- * mutable display name, so a rename must not retroactively relabel a historical run card. The
- * Model Hub is the one surface that layers a configured `modelTags` name on top of this.
- */
-export function councilRoleLabel(role: string): string {
-	const slot = councilSlotLabel(role);
-	if (slot) return slot;
-	const words = role
-		.replace(/([a-z\d])([A-Z])/g, "$1 $2")
-		.replace(/([A-Za-z])(\d)/g, "$1 $2")
-		.replace(/[-_]+/g, " ")
-		.split(/\s+/)
-		.filter(Boolean)
-		.map(word => `${word.charAt(0).toUpperCase()}${word.slice(1)}`);
-	// A role of only separators (a salvaged row may hold anything) humanizes to nothing; the raw id
-	// is still more useful to the operator than an empty cell.
-	return words.length > 0 ? words.join(" ") : role;
 }
 
 export type { ModelRole } from "@oh-my-pi/pi-tui/overlays/model-browser";
@@ -165,8 +131,7 @@ export function getKnownRoleIds(settings: Settings): string[] {
 
 /**
  * Get role info for a role name (built-in or custom).
- * Configured metadata overrides built-in defaults when present; a council roster slot with no
- * configured name reads as `Reviewer N` rather than as its raw `councilN` id.
+ * Configured metadata overrides built-in defaults when present.
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
@@ -176,6 +141,7 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	if (configured) {
 		return {
 			tag: builtIn?.tag,
+			// FORK(council): an unnamed council roster slot reads as `Reviewer N`.
 			name: configured.name || builtIn?.name || councilSlotLabel(role) || role,
 			color: configured.color && isValidThemeColor(configured.color) ? configured.color : builtIn?.color,
 			hidden: configured.hidden ?? builtIn?.hidden,
@@ -186,5 +152,6 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 
 	if (builtIn) return builtIn;
 
+	// FORK(council): an unnamed council roster slot reads as `Reviewer N`.
 	return { name: councilSlotLabel(role) ?? role, color: "muted", accepts: acceptsChat, section: "chat" };
 }

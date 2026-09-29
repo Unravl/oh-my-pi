@@ -32,13 +32,13 @@ app.history.search: []
 | `app.model.select`           | `Alt+M`                                                               | Open the model selector and set roles                                                                                                                                                |
 | `app.plan.toggle`            | `Alt+Shift+P`                                                         | Toggle plan mode                                                                                                                                                                     |
 | `app.history.search`         | `Ctrl+R`                                                              | Search prompt history                                                                                                                                                                |
-| `app.tools.expand`           | `Ctrl+O`                                                              | Toggle tool-output expansion; expands or collapses the Council pane instead while a run is live                                                                                      |
+| `app.tools.expand`           | `Ctrl+O`                                                              | Toggle tool-output expansion                                                                                                                                                         |
 | `app.tools.toggleVisibility` | `Ctrl+Shift+O`                                                        | Show or hide tool activity                                                                                                                                                           |
 | `app.thinking.toggle`        | `Ctrl+T`                                                              | Toggle thinking-block visibility                                                                                                                                                     |
 | `app.thinking.cycle`         | `Shift+Tab`                                                           | Cycle thinking level                                                                                                                                                                 |
 | `app.editor.external`        | `Ctrl+G`                                                              | Edit the draft in `$VISUAL` / `$EDITOR`                                                                                                                                              |
 | `app.message.followUp`       | `Ctrl+Q`, `Ctrl+Enter`                                                | Queue a follow-up message                                                                                                                                                            |
-| `app.message.dequeue`        | `Alt+Up`, `Shift+Up`                                                  | Dequeue a queued message back into the editor; `Shift+Up` first scrolls an expanded, scrollable Council pane                                                                         |
+| `app.message.dequeue`        | `Alt+Up`, `Shift+Up`                                                  | Dequeue a queued message back into the editor                                                                                                                                        |
 | `app.retry`                  | `Alt+R`                                                               | Retry the last failed assistant turn                                                                                                                                                 |
 | `app.display.reset`          | `Alt+L`                                                               | Reset terminal display                                                                                                                                                               |
 | `app.clipboard.copyLine`     | `Alt+Shift+L`                                                         | Copy the current line                                                                                                                                                                |
@@ -64,16 +64,6 @@ On Windows Terminal, `Ctrl+V` may be handled by the terminal paste command befor
 Terminals that implement OSC 5522 enhanced paste can send clipboard MIME data directly to `omp`; image pastes are attached as `[Image #N]`, while text/plain paste events keep normal paste behavior. When OSC 5522 is unavailable, bracketed paste still handles text, and a pasted single image-file path is loaded as an image when the file is readable from the `omp` host.
 
 Older unqualified action names are migrated when `keybindings.yml` is loaded, but new docs and new configs should use the namespaced action IDs above. Existing `keybindings.json` files are still accepted and migrated to `keybindings.yml`; `keybindings.yaml` is also accepted.
-
-## Council overloads
-
-While a [Council](./council.md) run is live and its pane is on screen, three chords change meaning:
-
-- `Ctrl+O` (`app.tools.expand`) expands or collapses the Council pane instead of transcript tool output. Both conditions must hold: an active run *and* a visible pane. Everywhere else the global behaviour is unchanged.
-- `Shift+Up` and `Shift+Down` scroll the pane, but only when it is **expanded** and its viewport can actually move. When the scroll offset cannot change (a collapsed pane, a pane whose content fits, or an already-pinned top or bottom), the keystroke is not consumed and falls through to `app.message.dequeue`, which shares the `Shift+Up` chord. `PgUp` and `PgDn` are consumed by an expanded, scrollable pane and otherwise fall through too.
-- `Esc` cancels the run. Council takes `Esc` first once it has reserved your streaming turn for adjudication, and ahead of draft preservation and the double-`Esc` navigation gesture once your session is idle.
-
-`/hotkeys` adds a Council row while a run is live, so the overloads are visible exactly when they apply.
 
 ## Vim editing mode
 

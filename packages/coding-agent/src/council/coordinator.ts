@@ -1,7 +1,7 @@
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
-import { councilRoleLabel } from "../config/model-roles";
+import { councilRoleLabel } from "../config/model-roles.fork";
 import type { Settings } from "../config/settings";
 import adjudicationRepairTemplate from "../prompts/council/adjudication-repair.md" with { type: "text" };
 import adjudicationRoundOneTemplate from "../prompts/council/adjudication-round-1.md" with { type: "text" };
@@ -12,7 +12,8 @@ import councilSummaryTemplate from "../prompts/council/summary.md" with { type: 
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
-import { withSessionSpawnPermit } from "../task";
+import { withSessionSpawnPermit } from "../task/index.fork";
+import { councilRoundMembers } from "./config";
 import {
 	reserveStructuredSubagentId,
 	runStructuredSubagent,
@@ -36,11 +37,13 @@ import {
 	assertCouncilResumeRosterWithinLimit,
 	type CouncilDispatchPlan,
 	type CouncilMainDispatchSnapshot,
+	councilChildMatchesPinnedModel,
 	councilDispatchWarnings,
 	preflightCouncilDispatch,
 	preflightCouncilMainDispatch,
 	resolveCouncilMainEffort,
 } from "./preflight";
+import { COUNCIL_MEMBER_FAILURE_SANITIZE_LIMIT, sanitizeCouncilFailureText } from "./text";
 import { inspectPromisedCouncilPublication, publishCouncilPlan } from "./publication";
 import {
 	COUNCIL_ADJUDICATION_INJECTION_CAP,
@@ -57,6 +60,7 @@ import {
 import {
 	COUNCIL_AGENT_ID_LIMIT,
 	COUNCIL_MANIFEST_VERSION,
+	COUNCIL_RUN_STATES,
 	type CouncilAdjudicatorSnapshot,
 	type CouncilInstructionSnapshot,
 	type CouncilManifest,
@@ -71,6 +75,8 @@ import {
 	isCouncilResumableManifest,
 	isCouncilRosterOverResumeLimit,
 	isCouncilTerminalState,
+	modelIdentity,
+	nullableEffort,
 	parseCouncilInstructionSnapshot,
 	parseCouncilManifest,
 } from "./state";
@@ -86,7 +92,6 @@ import { type CouncilStorage, CouncilStorageError, createCouncilStorage } from "
 const COUNCIL_CANCEL_DRAIN_TIMEOUT_MS = 5_000;
 const COUNCIL_PROGRESS_OUTPUT_LIMIT = 8;
 const COUNCIL_PROGRESS_LINE_LIMIT = 500;
-const COUNCIL_MEMBER_FAILURE_SANITIZE_LIMIT = 4_000;
 const COUNCIL_SUMMARY_WARNING_COUNT_LIMIT = 8;
 const COUNCIL_SUMMARY_WARNING_CHAR_LIMIT = 500;
 const PLANNER_METADATA_MARKER = "council-planner-metadata";
@@ -97,6 +102,39 @@ const MAIN_TELEMETRY_SAMPLE_MS = 500;
 const COUNCIL_RESUME_DISCOVERY_LIMIT = 5;
 /** Every lifecycle event reaches Main's context, so each line is capped at recap scale. */
 const COUNCIL_RUN_EVENT_CHAR_LIMIT = 300;
+/** Small pause between Main turn-acquisition retries after `AgentBusyError`. */
+const COUNCIL_MAIN_TURN_BUSY_BACKOFF_MS = 250;
+
+/**
+ * Allowed predecessor states per target state. The run's state machine is a line
+ * (`dispatching→planning→reviewing→…`) plus the two side doors every phase may exit through:
+ * `cancelling` on the way down and `publishing` between the last adjudication and settlement.
+ * `interrupted` additionally seeds the two resume entry states — rebinding a terminal manifest is
+ * the one sanctioned resurrection, and only `resume()` performs it. Terminal targets
+ * (`interrupted`/`failed`/`completed*`) are written by the dedicated terminalizers, not by this
+ * map. Anything outside the map is a bug — a stale async loop writing over a newer phase — and
+ * must surface rather than silently corrupt the durable phase.
+ */
+const COUNCIL_STATE_TRANSITIONS: Record<
+	Exclude<CouncilManifest["state"], "interrupted" | "failed" | "completed" | "completed-degraded">,
+	readonly CouncilManifest["state"][]
+> = {
+	dispatching: [],
+	// `failed` seeds the resume entry states too: an operational failure (a flapping provider, a
+	// missed planner draft) is resumable by design, and only `planner-schema`/`EEXIST` are terminal
+	// refusals — those never reach this write because `resume()` throws before rebinding.
+	planning: ["dispatching", "interrupted", "failed", "cancelling", "publishing"],
+	// `reviewing` may enter `publishing` directly: a resumed run that replays a persisted final
+	// round never re-enters `adjudicating`, so publication still has to be reachable.
+	reviewing: ["planning", "adjudicating", "round-transition", "interrupted", "failed", "cancelling", "publishing"],
+	"awaiting-main": ["reviewing", "cancelling", "publishing"],
+	adjudicating: ["reviewing", "awaiting-main", "cancelling", "publishing"],
+	"round-transition": ["adjudicating", "cancelling", "publishing"],
+	// `reviewing` is a legal predecessor of `publishing`: a resumed run that already holds a final
+	// plan version skips the round loop entirely and goes straight to publication.
+	publishing: ["adjudicating", "round-transition", "reviewing", "cancelling"],
+	cancelling: COUNCIL_RUN_STATES.filter(state => !isCouncilTerminalState(state)),
+};
 
 export interface CouncilCoordinatorHost {
 	session: AgentSession;
@@ -277,14 +315,6 @@ const coordinators = new Map<string, CoordinatorRegistryEntry>();
 const activeCoordinators = new Map<string, CouncilCoordinator>();
 const executingCoordinators = new WeakSet<CouncilCoordinator>();
 
-function modelIdentity(model: { provider: string; id: string }): string {
-	return `${model.provider}/${model.id}`;
-}
-
-function nullableEffort(effort: unknown): string | null {
-	return typeof effort === "string" ? effort : null;
-}
-
 function encodeMetadata(marker: string, value: unknown): string {
 	return `\n\n<!-- ${marker}:${Buffer.from(JSON.stringify(value)).toString("base64")} -->\n`;
 }
@@ -449,17 +479,16 @@ function boundedReports(ledger: RoundLedger, maxChars: number): BoundedCouncilRe
 	// number in a failure line and a different one in its findings.
 	const failureRecords = ledger.failures.flatMap((failure, index) => {
 		if (!failure) return [];
-		const slot = ledger.slots[index] ?? index + 1;
+		// Indexed directly, no `??` fallback: `ledger.slots` is built with one entry per round member
+		// slot, the same length as `ledger.failures`, so a divergence here is a bug that must throw
+		// rather than silently mislabel the slot.
+		const slot = ledger.slots[index]!;
 		return [
 			{
 				role: failure.role,
 				slot,
 				prefix: `Member ${failure.role} (slot ${slot}) failed: `,
-				reason: failure.reason
-					.slice(0, COUNCIL_MEMBER_FAILURE_SANITIZE_LIMIT)
-					.replace(/[\u0000-\u001f\u007f]+/g, " ")
-					.replace(/\s+/g, " ")
-					.trim(),
+				reason: sanitizeCouncilFailureText(failure.reason, COUNCIL_MEMBER_FAILURE_SANITIZE_LIMIT),
 			},
 		];
 	});
@@ -493,7 +522,7 @@ function boundedReports(ledger: RoundLedger, maxChars: number): BoundedCouncilRe
 		report
 			? [
 					JSON.stringify({
-						slot: ledger.slots[index] ?? index + 1,
+						slot: ledger.slots[index]!,
 						readiness: report.readiness,
 						findingCount: report.findings.length,
 					}),
@@ -505,7 +534,7 @@ function boundedReports(ledger: RoundLedger, maxChars: number): BoundedCouncilRe
 			(report, index) =>
 				report?.findings.map(finding => ({
 					finding,
-					slot: ledger.slots[index] ?? index + 1,
+					slot: ledger.slots[index]!,
 					readiness: report.readiness,
 				})) ?? [],
 		)
@@ -532,6 +561,26 @@ function boundedReports(ledger: RoundLedger, maxChars: number): BoundedCouncilRe
 	return { text: included.join("\n"), overflowCount: omittedIds.length, overflowIds: omittedIds.join(", ") };
 }
 
+/**
+ * Whether an error looks like a transient provider/transport failure worth one re-attempt.
+ * Shape-based only — auth failures, rate limits, 5xx codes, and transport wording — never a
+ * match against a model name, so a genuinely misconfigured run is never retried into more spend.
+ */
+function isRetryableCouncilError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const code = errorCode(error);
+	if (code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EAI_AGAIN") return true;
+	if (error.name === "AbortError") return false;
+	const message = error.message.toLowerCase();
+	return (
+		/\b(?:401|403|429|500|502|503|504|5xx)\b/.test(message) ||
+		/overloaded|rate.?limit|too many requests|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|connection.?lost|fetch failed|timeout|timed.?out|socket hang up|reset by peer/.test(
+			message,
+		) ||
+		/credential|unauthorized|authentication|api key|apikey/.test(message)
+	);
+}
+
 export class CouncilCoordinator {
 	readonly #host: CouncilCoordinatorHost;
 	readonly #listeners = new Set<CoordinatorListener>();
@@ -545,6 +594,8 @@ export class CouncilCoordinator {
 	readonly #lifecycleKeys = new Set<string>();
 	/** FIFO for lifecycle delivery, so a cancel racing a round checkpoint still reads in order. */
 	#lifecycleTail: Promise<void> = Promise.resolve();
+	/** Rounds the currently executing dispatch actually runs; the lifecycle budget keys off this. */
+	#executingDispatchRounds: number | undefined;
 	#mainTurnGeneration = 0;
 	#ownedMainTurn: number | undefined;
 	#handlerGeneration: number | undefined;
@@ -775,7 +826,16 @@ export class CouncilCoordinator {
 	async cancel(): Promise<CouncilManifest> {
 		if (this.#setupInFlight) {
 			await this.cancelForSessionTransition();
-			throw abortError();
+			// A raw AbortError here is the coordinator's internal cancellation signal, not something a
+			// cancel caller can act on: either the run interrupted into a resumable manifest — hand
+			// that back — or the cancellation itself failed to terminalize, which must surface in the
+			// operator's terms.
+			if (this.snapshot && isCouncilTerminalState(this.snapshot.state)) {
+				return structuredClone(this.snapshot);
+			}
+			throw new Error(
+				`Council cancellation did not reach a terminal state within ${COUNCIL_CANCEL_DRAIN_TIMEOUT_MS}ms`,
+			);
 		}
 		const manifest = this.snapshot ? structuredClone(this.snapshot) : await this.status();
 		if (!manifest) throw new Error("No council run exists for this session");
@@ -799,6 +859,13 @@ export class CouncilCoordinator {
 		await Promise.race([Promise.all(drains), timeout]);
 		if (this.snapshot && !isCouncilTerminalState(this.snapshot.state)) {
 			await Promise.race([observe(this.#interrupt("cancel", "Council run cancelled")), timeout]);
+		}
+		// Same contract `cancelForSessionTransition` enforces: a success-shaped return with a still
+		// nonterminal manifest would tell the caller the cancel landed when it did not. A drain error
+		// is the more precise cause and wins over the generic timeout wording.
+		if (this.snapshot && !isCouncilTerminalState(this.snapshot.state)) {
+			if (drainFailure) throw drainFailure;
+			throw new Error(`Council cancellation timed out after ${COUNCIL_CANCEL_DRAIN_TIMEOUT_MS}ms`);
 		}
 		if (drainFailure) throw drainFailure;
 		return structuredClone(this.snapshot!);
@@ -872,6 +939,13 @@ export class CouncilCoordinator {
 			this.#abortController.signal.throwIfAborted();
 			this.snapshot = structuredClone(manifest);
 			this.#clearLiveTelemetry();
+			// Same-instance resume: the coordinator instance survives the cancel that settled the
+			// original run, so the keys it recorded for this run id would dedupe the resumed kickoff
+			// and round-start cards into no-ops. Clearing them for the resumed run reopens its story;
+			// keys from other run ids are left alone (they are inert for this run's budget count).
+			for (const key of [...this.#lifecycleKeys]) {
+				if (key.startsWith(`${manifest.runId}:`)) this.#lifecycleKeys.delete(key);
+			}
 			await this.#assertResumePublicationAvailable(manifest);
 			if (dispatch.adjudicator.mode === "main") this.#assertAdjudicationSurface();
 			delete this.snapshot.failure;
@@ -882,7 +956,9 @@ export class CouncilCoordinator {
 			if (dispatch.adjudicator.mode === "main") {
 				this.snapshot.adjudicator = adjudicatorFromPlan(dispatch, this.#now(), manifest.instructionSnapshot.sha256);
 			}
-			this.snapshot.state = this.snapshot.planVersions.length === 0 ? "planning" : "reviewing";
+			// The rebind target is derived from the persisted plan history, never a fresh run's line:
+			// a resumed run starts in `planning` (no draft yet) or re-enters `reviewing`.
+			this.#writeState(this.snapshot.planVersions.length === 0 ? "planning" : "reviewing");
 			await this.#checkpoint();
 			this.#abortController.signal.throwIfAborted();
 			this.#setupInFlight = false;
@@ -986,7 +1062,18 @@ export class CouncilCoordinator {
 		if (!this.#abortController) throw new Error("Council execution abort controller is unavailable");
 		this.#setupInFlight = false;
 		this.#setExecutionInFlight(true);
+		this.#executingDispatchRounds = dispatch.rounds;
 		this.completion = this.#executeGuarded(dispatch, this.#abortController.signal);
+		// `completion` is only awaited by callers that already know the run ended (cancel, tests,
+		// lifecycle paths). An unobserved rejection would surface as an unhandled rejection and lose
+		// the log line that names the run, so a detached observer guarantees every rejection is
+		// recorded exactly once while awaiters still get the original rejection.
+		this.completion.catch(error => {
+			logger.warn("Council run rejected without an observer", {
+				runId: this.snapshot?.runId,
+				error: errorText(error),
+			});
+		});
 	}
 
 	async #executeGuarded(dispatch: CouncilDispatchPlan, signal: AbortSignal): Promise<void> {
@@ -1066,19 +1153,26 @@ export class CouncilCoordinator {
 			signal.throwIfAborted();
 			plan = adjudication.plan;
 			priorAdjudication = adjudication;
-			if (!finalRound) this.snapshot!.state = "round-transition";
+			if (!finalRound) this.#writeState("round-transition");
 			await this.#checkpoint();
 			signal.throwIfAborted();
 		}
 		const finalRound = this.snapshot!.rounds[this.snapshot!.rounds.length - 1]!;
 		const finalIds = finalRound.members.flatMap(member => member.findingIds);
 		validateCouncilAdjudication(priorAdjudication, finalIds, finalAllowedDuplicateTargetIds);
+		// The documented "writing the plan" phase: set through the checked helper (persisted by the
+		// checkpoint inside it) so observers see the run enter publication; `#settle` overwrites it
+		// with the terminal state right after. This is the only publish call, and the promised
+		// outputPath is immutable, so the returned path is always the one this manifest carries.
+		await this.#setState("publishing");
+		signal.throwIfAborted();
 		const published = await publishCouncilPlan({
 			planRoot: await this.#storage!.canonicalPlanRoot(),
 			outputPath: this.snapshot!.outputPath,
 			content: plan,
 			now: this.#now(),
 			resume: this.#resumeExecution,
+			origin: this.snapshot!.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN,
 			signal,
 		});
 		signal.throwIfAborted();
@@ -1120,17 +1214,14 @@ export class CouncilCoordinator {
 		});
 		let result: StructuredSubagentResult;
 		try {
-			result = await this.#runChild(
-				{
-					...dispatch.plannerRequest,
-					assignment,
-					identity: { id: agentId, label, inspectOnly: true },
-					index: 0,
-					signal,
-					onProgress: progress => this.#capturePlannerProgress(agentId, progress),
-				},
+			result = await this.#runCouncilChildWithRetry({
+				...dispatch.plannerRequest,
+				assignment,
+				identity: { id: agentId, label, inspectOnly: true },
+				index: 0,
 				signal,
-			);
+				onProgress: progress => this.#capturePlannerProgress(agentId, progress),
+			});
 		} catch (error) {
 			this.#setSoloChild(undefined);
 			if (isAbort(error, signal)) throw abortError();
@@ -1305,6 +1396,11 @@ export class CouncilCoordinator {
 		const prefix = councilSlotPrefix(globalSlot);
 		const label = `Council ${councilRoleLabel(member.role)} r${roundNumber}`;
 		let schemaRetry = false;
+		// Whether this attempt produced anything durable (usage, artifact, resolved model). A paid
+		// failure keeps its artifact and finding ids; only a failure that wrote nothing clears them.
+		let written = false;
+		// One re-attempt for retryable provider/transport failures, reusing the schema-retry loop.
+		let transientRetry = false;
 		try {
 			for (;;) {
 				const assignment = prompt.render(memberTaskTemplate, {
@@ -1345,28 +1441,46 @@ export class CouncilCoordinator {
 				signal.throwIfAborted();
 				this.#assertPinnedModel(result, modelIdentity(member.model));
 				const validationStatus = result.result.structuredOutput?.status;
-				if (validationStatus !== "invalid") {
-					this.#assertChildResult(result, modelIdentity(member.model));
-				}
 				let report: CouncilReport;
-				try {
-					report = validateIncomingCouncilReport(result.result.structuredOutput?.data, globalSlot);
-				} catch (error) {
-					if (!schemaRetry && !result.result.aborted && validationStatus === "invalid") {
-						schemaRetry = true;
-						record.attempts++;
-						await this.#checkpoint();
-						signal.throwIfAborted();
-						continue;
+				if (validationStatus === "invalid") {
+					try {
+						report = validateIncomingCouncilReport(result.result.structuredOutput?.data, globalSlot);
+					} catch (error) {
+						if (!schemaRetry && !result.result.aborted) {
+							schemaRetry = true;
+							record.attempts++;
+							await this.#checkpoint();
+							signal.throwIfAborted();
+							continue;
+						}
+						throw error;
 					}
-					throw error;
+				} else {
+					try {
+						this.#assertChildResult(result, modelIdentity(member.model));
+					} catch (error) {
+						// A provider/transport failure gets one re-attempt; aborted children never do —
+						// the cancellation terminalizes the run and a retry would race it.
+						if (!transientRetry && !result.result.aborted && isRetryableCouncilError(error)) {
+							transientRetry = true;
+							record.attempts++;
+							await this.#checkpoint();
+							signal.throwIfAborted();
+							continue;
+						}
+						throw error;
+					}
+					report = validateIncomingCouncilReport(result.result.structuredOutput?.data, globalSlot);
 				}
-				this.#assertChildResult(result, modelIdentity(member.model));
 				const artifact = await this.#storage!.writeArtifact(
 					this.snapshot!.runId,
 					`${member.role}-r${roundNumber}.json`,
 					`${JSON.stringify(report, null, 2)}\n`,
 				);
+				// From here on the attempt owns a durable artifact reference: a failure after this
+				// point (the settling checkpoint, an abort race) must keep it rather than discard a
+				// paid report, so the catch only clears fields when `written` is still false.
+				written = true;
 				signal.throwIfAborted();
 				record.status = "succeeded";
 				record.finishedAt = this.#now();
@@ -1381,13 +1495,20 @@ export class CouncilCoordinator {
 			}
 		} catch (error) {
 			if (!this.snapshot || isCouncilTerminalState(this.snapshot.state)) return;
+			// A reviewer cancelled by the run's own abort must not degrade the run: the interruption
+			// terminalizes it anyway, and marking `degraded` here would mislabel a resume that
+			// finishes cleanly as `completed-degraded`.
+			if (!signal.aborted) this.snapshot!.degraded = true;
 			record.status = signal.aborted ? "cancelled" : "failed";
 			record.finishedAt = this.#now();
-			record.artifact = null;
 			record.failureReason = errorText(error);
-			record.findingIds = [];
+			// A paid failure keeps its artifact and finding ids — the operator is billed for the
+			// transcript either way — so only a failure that wrote nothing clears them.
+			if (!written) {
+				record.artifact = null;
+				record.findingIds = [];
+			}
 			ledger.failures[slot] = { role: record.role, reason: record.failureReason };
-			this.snapshot!.degraded = true;
 			if (solo) this.#setSoloChild(undefined);
 			this.#liveMembers.delete(this.#memberProgressKey(roundNumber, record.order));
 			this.#settleRoundIfLast(round);
@@ -1700,25 +1821,22 @@ export class CouncilCoordinator {
 			});
 			let result: StructuredSubagentResult;
 			try {
-				result = await this.#runChild(
-					{
-						...request,
-						assignment: content,
-						identity: { id: agentId, label, inspectOnly: true },
-						index: 0,
-						signal,
-						onProgress: progress =>
-							this.#captureLiveProgress(
-								agentId,
-								COUNCIL_PLANNER_PROGRESS_ROUND,
-								"adjudicator",
-								COUNCIL_ADJUDICATOR_PROGRESS_ORDER,
-								attempt + 1,
-								progress,
-							),
-					},
+				result = await this.#runCouncilChildWithRetry({
+					...request,
+					assignment: content,
+					identity: { id: agentId, label, inspectOnly: true },
+					index: 0,
 					signal,
-				);
+					onProgress: progress =>
+						this.#captureLiveProgress(
+							agentId,
+							COUNCIL_PLANNER_PROGRESS_ROUND,
+							"adjudicator",
+							COUNCIL_ADJUDICATOR_PROGRESS_ORDER,
+							attempt + 1,
+							progress,
+						),
+				});
 			} catch (error) {
 				this.#clearAdjudicatorTelemetry();
 				if (isAbort(error, signal)) throw abortError();
@@ -1751,7 +1869,6 @@ export class CouncilCoordinator {
 					context.priorIds,
 					context.gradeSlots,
 				);
-				this.#assertChildResult(result, expectedModel);
 				return adjudication;
 			} catch (error) {
 				lastError = error;
@@ -1787,11 +1904,30 @@ export class CouncilCoordinator {
 		generation: number,
 		signal: AbortSignal,
 	): Promise<void> {
-		for (;;) {
+		// An adjudication turn is the one thing a council run cannot reschedule — if Main never
+		// becomes idle-and-promptable, the run cannot wait forever inside its own checkpoint chain.
+		// Identity retries are cheap re-checks, not provider failures, so they share the budget.
+		const MAX_TURN_ACQUISITION_ATTEMPTS = 3;
+		// Last snapshot `preflightCouncilMainDispatch` validated. A busy turn proves the live surface
+		// was promptable seconds ago, so a re-attempt skips the full preflight (its auth check is the
+		// expensive part) unless the session's model/effort has since changed.
+		let validated: CouncilMainDispatchSnapshot | undefined;
+		for (let attempt = 0; attempt < MAX_TURN_ACQUISITION_ATTEMPTS; attempt++) {
 			await abortable(this.#host.session.waitForIdle(), signal);
 			if (signal.aborted) throw abortError();
-			const main = await abortable(preflightCouncilMainDispatch(this.#host), signal);
+			const current = this.#host.session.model;
+			const currentEffort = current
+				? resolveCouncilMainEffort(current, this.#host.session.thinkingLevel)
+				: undefined;
+			const main =
+				validated &&
+				current &&
+				modelIdentity(current) === modelIdentity(validated.model) &&
+				nullableEffort(currentEffort) === nullableEffort(validated.effort)
+					? validated
+					: await abortable(preflightCouncilMainDispatch(this.#host), signal);
 			if (signal.aborted) throw abortError();
+			validated = main;
 			let identityChanged = false;
 			try {
 				await this.#host.session.promptCustomMessage(
@@ -1823,10 +1959,29 @@ export class CouncilCoordinator {
 				return;
 			} catch (error) {
 				this.#setOwnedMainTurn(undefined);
-				if (identityChanged || error instanceof AgentBusyError) continue;
+				if (identityChanged) {
+					// The preflight identity is the adjudicator contract the run was validated under; a
+					// mid-run change is not a transient condition to out-wait but a divergence between
+					// the durable manifest and the live session, so the run fails with a precise code
+					// instead of prompting whoever Main now is.
+					const divergence = new Error(
+						"Council Main model or effort changed during adjudication turn acquisition; the preflight identity no longer matches the live session",
+					);
+					await this.#fail("adjudication", divergence, "COUNCIL_MAIN_IDENTITY_CHANGED");
+					throw divergence;
+				}
+				if (error instanceof AgentBusyError) {
+					await abortable(Bun.sleep(COUNCIL_MAIN_TURN_BUSY_BACKOFF_MS), signal);
+					continue;
+				}
 				throw error;
 			}
 		}
+		const exhausted = new Error(
+			`Council Main turn acquisition failed after ${MAX_TURN_ACQUISITION_ATTEMPTS} attempts; Main never became idle and promptable with a stable model identity.`,
+		);
+		await this.#fail("adjudication", exhausted, "COUNCIL_MAIN_TURN_ACQUISITION_EXHAUSTED");
+		throw exhausted;
 	}
 
 	/**
@@ -1864,15 +2019,38 @@ export class CouncilCoordinator {
 		);
 	}
 
+	/**
+	 * One re-attempt for a retryable provider/transport failure (auth, rate limit, 5xx, transport —
+	 * classified by error shape, never a model name). Aborted children never retry: the
+	 * cancellation terminalizes the run and a retry would race it. The failure is logged so a
+	 * flapping provider is visible in the run's history without a second failed run to diagnose.
+	 */
+	async #runCouncilChildWithRetry(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
+		// Council dispatches always carry a signal; the structured-subagent type only makes it
+		// optional for direct callers. A detached controller keeps the no-signal shape legal here.
+		const signal = request.signal ?? new AbortController().signal;
+		try {
+			return await this.#runChild({ ...request, signal }, signal);
+		} catch (error) {
+			if (signal.aborted || isAbort(error, signal) || !isRetryableCouncilError(error)) throw error;
+			logger.warn("Council child hit a retryable failure; re-attempting once", {
+				agent: request.agent,
+				label: request.identity?.label,
+				error: errorText(error),
+			});
+		}
+		return this.#runChild({ ...request, signal }, signal);
+	}
+
 	#assertPinnedModel(result: StructuredSubagentResult, expectedModel: string): void {
 		const child = result.result;
-		if (child.authFallbackUsed) throw new Error("Pinned council child used an authentication fallback");
-		if (
-			!child.resolvedModel ||
-			(child.resolvedModel !== expectedModel && !child.resolvedModel.startsWith(`${expectedModel}:`))
-		) {
+		// The unified preflight predicate: same fallback refusal, same exact-or-suffixed model match.
+		// The wording stays local so an operator sees the same sentence this path has always thrown.
+		if (!councilChildMatchesPinnedModel(child, expectedModel)) {
 			throw new Error(
-				`Pinned council child resolved to ${child.resolvedModel ?? "an unknown model"} instead of ${expectedModel}`,
+				child.authFallbackUsed
+					? "Pinned council child used an authentication fallback"
+					: `Pinned council child resolved to ${child.resolvedModel ?? "an unknown model"} instead of ${expectedModel}`,
 			);
 		}
 	}
@@ -2020,14 +2198,35 @@ export class CouncilCoordinator {
 
 	async #setState(state: CouncilManifest["state"]): Promise<void> {
 		if (!this.snapshot || isCouncilTerminalState(this.snapshot.state)) return;
-		this.snapshot.state = state;
+		this.#writeState(state);
 		await this.#checkpoint();
+	}
+
+	/**
+	 * The only place a non-terminal state transition lands. Terminalizers (#settle, #interrupt,
+	 * #fail) route through it too, so every durable write is transition-checked; a terminal state is
+	 * written directly because the map has no predecessors for it — once terminal, the run never
+	 * changes state again.
+	 */
+	#writeState(state: CouncilManifest["state"]): void {
+		const snapshot = this.snapshot;
+		if (!snapshot) throw new Error("Council state write requires a manifest");
+		if (snapshot.state === state) return;
+		if (isCouncilTerminalState(state)) {
+			snapshot.state = state;
+			return;
+		}
+		const allowed = COUNCIL_STATE_TRANSITIONS[state];
+		if (!allowed.includes(snapshot.state)) {
+			throw new Error(`Council run ${snapshot.runId}: illegal state transition ${snapshot.state} -> ${state}`);
+		}
+		snapshot.state = state;
 	}
 
 	async #settle(state: "completed" | "completed-degraded"): Promise<void> {
 		if (!this.snapshot || isCouncilTerminalState(this.snapshot.state)) return;
 		this.#clearLiveTelemetry();
-		this.snapshot.state = state;
+		this.#writeState(state);
 		this.snapshot.timestamps.finishedAt = this.#now();
 		await this.#checkpoint();
 		await this.#emitTerminalEvent();
@@ -2048,11 +2247,17 @@ export class CouncilCoordinator {
 			}
 		}
 		this.#clearLiveTelemetry();
-		this.snapshot.state = "interrupted";
+		this.#writeState("interrupted");
 		this.snapshot.failure = { phase, reason, code: "COUNCIL_INTERRUPTED", time: now };
 		this.snapshot.timestamps.finishedAt = now;
 		this.snapshot.timestamps.interruptedAt = now;
-		await this.#checkpoint();
+		// Phase "cancel" arrives here through two paths — the cancel() drain and the #executeGuarded
+		// abort branch — so the card is emitted at the single convergence point instead of both.
+		// The lifecycle dedupe set makes a double emit a no-op.
+		if (phase === "cancel") {
+			void this.#emitLifecycleEvent("cancel", `Council ${this.snapshot.runId} cancelled: ${reason}`);
+		}
+		await this.#persistTerminalBestEffort();
 		await this.#emitTerminalEvent();
 	}
 
@@ -2071,11 +2276,28 @@ export class CouncilCoordinator {
 			}
 		}
 		this.#clearLiveTelemetry();
-		this.snapshot.state = "failed";
+		this.#writeState("failed");
 		this.snapshot.failure = { phase, reason: errorText(error), ...(code ? { code } : {}), time: now };
 		this.snapshot.timestamps.finishedAt = now;
-		await this.#checkpoint();
+		await this.#persistTerminalBestEffort();
 		await this.#emitTerminalEvent();
+	}
+
+	/**
+	 * Persist a terminal transition without ever throwing: the terminal manifest is already decided
+	 * in memory, so a storage failure here must not escape and reject `this.completion` unobserved —
+	 * the pre-fix failure mode that left a run nonterminal on disk forever. The checkpoint is
+	 * attempted once, a storage error is logged, and the in-memory snapshot still stands.
+	 */
+	async #persistTerminalBestEffort(): Promise<void> {
+		try {
+			await this.#checkpoint();
+		} catch (error) {
+			logger.warn("Council terminal checkpoint failed; terminal state held in memory only", {
+				runId: this.snapshot?.runId,
+				error: errorText(error),
+			});
+		}
 	}
 
 	/**
@@ -2138,13 +2360,14 @@ export class CouncilCoordinator {
 				sha256: instructionArtifact.sha256,
 			},
 			// Round N runs exactly the roster members that serve it, so a reviewer pinned to the other
-			// round is absent here rather than sitting permanently `pending`.
+			// round is absent here rather than sitting permanently `pending`. The shared helper is the
+			// single authority, matching manifest validation and dispatch.
 			rounds: Array.from({ length: dispatch.rounds }, (_, index) => ({
 				round: index + 1,
 				status: "pending",
 				startedAt: null,
 				finishedAt: null,
-				members: roster.filter(member => member.rounds.includes(index + 1)).map(blankMember),
+				members: councilRoundMembers(roster, index + 1).map(blankMember),
 			})),
 			planVersions: [],
 			usage: zeroCouncilUsage(),
@@ -2208,7 +2431,7 @@ export class CouncilCoordinator {
 			`Council publication target already exists: ${manifest.outputPath}; rename or remove it, or start a new run.`,
 		);
 		const now = this.#now();
-		this.snapshot.state = "failed";
+		this.#writeState("failed");
 		this.snapshot.failure = { phase: "publication", reason: error.message, code: "EEXIST", time: now };
 		this.snapshot.timestamps.finishedAt = now;
 		delete this.snapshot.timestamps.interruptedAt;
@@ -2297,9 +2520,14 @@ export class CouncilCoordinator {
 		const runId = manifest.runId;
 		const key = `${runId}:${kind}:${options.round ?? ""}`;
 		if (this.#lifecycleKeys.has(key)) return this.#lifecycleTail;
-		// Kickoff, a start/settle pair per round, and cancellation. The terminal event names the
-		// recovery command, so it is the one event the ceiling never drops.
-		const budget = 2 + 2 * Math.max(1, manifest.config.rounds);
+		// The ceiling must cover what the executing dispatch actually runs — a start/settle pair per
+		// round plus the kickoff and cancellation — not what the config allows, or a resumed run that
+		// replays a round-start card would silently exceed the old config-derived ceiling and drop
+		// events. A resumed run gets +1: its kickoff is a distinct card the original budget never
+		// planned for. The terminal event names the recovery command, so it is the one event the
+		// ceiling never drops.
+		const dispatchRounds = this.#executingDispatchRounds ?? Math.max(1, manifest.config.rounds);
+		const budget = 2 + 2 * dispatchRounds + (this.#resumeExecution ? 1 : 0);
 		const spent = [...this.#lifecycleKeys].filter(entry => entry.startsWith(`${runId}:`)).length;
 		if (kind !== "terminal" && spent >= budget) {
 			logger.debug("Council lifecycle event dropped at the run ceiling", { runId, kind });

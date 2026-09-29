@@ -56,14 +56,6 @@
 
 ### Added
 
-- Added `deepseek-v4.1-flash-expires-on-0910` to the DeepSeek catalog with the same pricing, limits, and thinking levels as V4 Flash.
-- Added DeepSeek cost estimates that follow published peak/off-peak rates.
-- Added dated, announced price changes to the catalog, so rates switch on their effective date (e.g. DeepSeek Pro moving to Flash rates).
-- Added Grok 4.7 to the xAI Grok OAuth (SuperGrok) model picker.
-
-### Changed
-
-- Codex model discovery now lists exactly what each OAuth account's backend advertises; the bundled `gpt-6-astra` row is no longer synthesized into live discovery results.
 - Expanded OpenRouter provider support with embedding, reranking, video generation, text-to-speech, and speech-to-text capabilities, including five new speech-to-text models.
 - Added speech-to-text support to the OpenAI provider.
 
@@ -482,10 +474,6 @@
 
 ### Added
 
-- Regenerated the Cursor agent protobufs to model hosted WebFetch permission queries (`interaction_query` / `interaction_response` field 9) and the matching `ToolCall` variant (field 37).
-### Fixed
-
-- Fixed `opencode-go/muse-spark-1.2` and `muse-spark-1.2-contributor` exposing no thinking levels. Live `/zen/go/v1/models` discovery returns bare ids with no capability metadata, and neither id has a bundled `opencode-go` row, so discovery fell back to generic defaults (`reasoning: false` on chat completions) and the effort picker stayed empty. Both ids now resolve to the Responses route with the documented Muse Spark surface (thinking-off plus `minimal`/`low`/`medium`/`high`/`xhigh`, 1M context, 131K max output, and image input), and the OpenCode model-cache namespace is bumped so rows already cached as non-reasoning are refetched.
 - Added helper functions and constants for reading enterprise ChatGPT workspace data-residency regions from Codex OAuth access tokens and forwarding the residency header to Codex backend endpoints.
 
 ### Changed
@@ -548,8 +536,6 @@
 
 ### Fixed
 
-- Fixed `streamMarkupHealingPattern` gating DeepSeek DSML healing on a provider-id allowlist, which left DeepSeek models behind user-configured proxies (LiteLLM, private gateways) with no tool-call grammar. Whether the envelope leaks is decided by the serving stack behind the host, not the provider id, so any DeepSeek model on a non-official-OpenAI endpoint now selects `"dsml"`.
-- Fixed SuperGrok (`xai-oauth`) Grok 4.6 hiding the thinking-level picker: the Responses effort-capable allowlist now includes `grok-4.6`, so `/model` can select the documented `low`/`medium`/`high`/`xhigh` ladder (`max` is rejected by api.x.ai).
 - Raised the GPT-5.6 Sol/Terra/Luna context window on the Codex transport (openai-codex) from 372K to 1M tokens: OpenAI enabled the 1M window for subscription Codex on 2026-08-16, but the Codex model registry still reports the stale 272,000, so discovery now floors these SKUs at 1,000,000 instead of trusting the reported value ([openai/codex#38917](https://github.com/openai/codex/issues/38917)).
 
 ## [17.3.5] - 2026-08-16
@@ -582,9 +568,6 @@
 - Fixed raw `COPILOT_GITHUB_TOKEN` credentials skipping plan-specific endpoint discovery, which routed GitHub Copilot Business model requests to the personal endpoint and returned HTTP 403. The GitHub Copilot model cache is now scoped per credential, so switching the token no longer serves another account's stale endpoint for the cache TTL ([#8507](https://github.com/can1357/oh-my-pi/issues/8507)).
 - Fixed the OpenRouter `deepseek/deepseek-v4-pro-0813` route silently clamping the reasoning effort to `high`: the dated SKU advertises (and accepts) the wire-exact `low`/`high`/`max` ladder, so its effort override no longer collapses to `high`-only. The undated `deepseek/deepseek-v4-pro` OpenRouter route stays `high`-only. ([#8517](https://github.com/can1357/oh-my-pi/issues/8517))
 
-- Fixed SuperGrok (`xai-oauth`) Grok 4.6 hiding the thinking-level picker: the Responses effort-capable allowlist now includes `grok-4.6`, so `/model` can select the documented `low`/`medium`/`high`/`xhigh` ladder (`max` is rejected by api.x.ai).
-
-- Fixed `streamMarkupHealingPattern` gating DeepSeek DSML healing on a provider-id allowlist, which left DeepSeek models behind user-configured proxies (LiteLLM, private gateways) with no tool-call grammar. Whether the envelope leaks is decided by the serving stack behind the host, not the provider id, so any DeepSeek model on a non-official-OpenAI endpoint now selects `"dsml"`.
 ## [17.3.2] - 2026-08-13
 
 ### Added

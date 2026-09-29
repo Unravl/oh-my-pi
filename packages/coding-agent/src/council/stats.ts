@@ -1,7 +1,8 @@
-import { councilRoleLabel } from "../config/model-roles";
+import { councilRoleLabel } from "../config/model-roles.fork";
 import type { StructuredSubagentResult } from "../task/structured-subagent";
+import "../task/types.fork";
 import { COUNCIL_DISPOSITIONS, type CouncilAdjudication, type CouncilDisposition, type CouncilGrade } from "./schema";
-import type { CouncilManifest, CouncilRunState, CouncilUsage } from "./state";
+import type { CouncilManifest, CouncilRoundRecord, CouncilRunState, CouncilUsage } from "./state";
 
 /** Warning rows a stats box will ever show; the tail is reported as a count. */
 export const COUNCIL_STATS_WARNING_LIMIT = 8;
@@ -103,7 +104,7 @@ function emptyTally(): CouncilDispositionTally {
 	return tally;
 }
 
-function addUsage(target: CouncilUsage, source: CouncilUsage | undefined): void {
+export function addUsage(target: CouncilUsage, source: CouncilUsage | undefined): void {
 	if (!source) return;
 	target.requests += source.requests;
 	target.tokens += source.tokens;
@@ -120,10 +121,19 @@ function reviewerStatus(statuses: readonly string[]): string {
 	return statuses.at(-1) ?? "pending";
 }
 
-function plannerStatus(manifest: CouncilManifest): string {
+/**
+ * Planner-phase failure phases include the storage-recovery writer's `planVersions[<n>]` records
+ * (storage.ts), which describe planner-side write attempts but do not carry the `planner` prefix.
+ */
+export function isPlannerFailurePhase(phase: string): boolean {
+	return phase.startsWith("planner") || phase.startsWith("planVersions[");
+}
+
+export function plannerRowStatus(manifest: CouncilManifest): string {
 	if (manifest.planVersions.some(version => version.kind === "draft")) return "succeeded";
 	if (manifest.state === "planning") return "running";
-	if (manifest.state === "failed" && manifest.failure?.phase.startsWith("planner")) return "failed";
+	if (manifest.state === "failed" && manifest.failure && isPlannerFailurePhase(manifest.failure.phase))
+		return "failed";
 	if (manifest.state === "interrupted") return "interrupted";
 	return "pending";
 }
@@ -133,7 +143,7 @@ function plannerStatus(manifest: CouncilManifest): string {
  * `pending` the moment a new state landed, which is exactly how the `publishing` window would have
  * made a finished adjudication look like it had never started.
  */
-function adjudicatorStatus(manifest: CouncilManifest): string {
+export function adjudicatorRowStatus(manifest: CouncilManifest): string {
 	switch (manifest.state) {
 		case "completed":
 		case "completed-degraded":
@@ -144,7 +154,9 @@ function adjudicatorStatus(manifest: CouncilManifest): string {
 		case "awaiting-main":
 			return "running";
 		case "failed":
-			return manifest.failure?.phase.startsWith("planner") === true ? "pending" : "failed";
+			// A planner-phase failure means adjudication never started — see isPlannerFailurePhase for
+			// why `planVersions[<n>]` (storage recovery writer) counts as planner-phase.
+			return manifest.failure && isPlannerFailurePhase(manifest.failure.phase) ? "pending" : "failed";
 		case "interrupted":
 			return "interrupted";
 		case "dispatching":
@@ -154,6 +166,15 @@ function adjudicatorStatus(manifest: CouncilManifest): string {
 		case "cancelling":
 			return "pending";
 	}
+}
+
+/** The round the operator should be watching: running first, then queued, then the newest. */
+export function councilCurrentRound(manifest: CouncilManifest): CouncilRoundRecord | undefined {
+	return (
+		manifest.rounds.find(round => round.status === "running") ??
+		manifest.rounds.find(round => round.status === "pending") ??
+		manifest.rounds.at(-1)
+	);
 }
 
 function boundedWarnings(manifest: CouncilManifest): string[] {
@@ -166,12 +187,12 @@ function boundedWarnings(manifest: CouncilManifest): string[] {
 			if (member.failureReason) raw.push(`${label} round ${round.round}: ${member.failureReason}`);
 		}
 	}
-	const shown = raw
-		.slice(0, COUNCIL_STATS_WARNING_LIMIT)
-		.map(warning => warning.slice(0, COUNCIL_STATS_WARNING_CHAR_LIMIT))
-		.filter(Boolean);
-	if (raw.length > COUNCIL_STATS_WARNING_LIMIT) {
-		shown.push(`${raw.length - COUNCIL_STATS_WARNING_LIMIT} more warnings`);
+	// Filter before slicing: an empty warning must not consume a display slot or inflate the
+	// remainder count.
+	const bounded = raw.map(warning => warning.slice(0, COUNCIL_STATS_WARNING_CHAR_LIMIT)).filter(Boolean);
+	const shown = bounded.slice(0, COUNCIL_STATS_WARNING_LIMIT);
+	if (bounded.length > COUNCIL_STATS_WARNING_LIMIT) {
+		shown.push(`${bounded.length - COUNCIL_STATS_WARNING_LIMIT} more warnings`);
 	}
 	return shown;
 }
@@ -242,8 +263,8 @@ export function summarizeCouncilRun(
 			model: manifest.planner.resolvedModel,
 			effort: manifest.planner.effort,
 			advisor: manifest.planner.advisor,
-			attempts: plannerStatus(manifest) === "pending" ? 0 : 1,
-			status: plannerStatus(manifest),
+			attempts: plannerRowStatus(manifest) === "pending" ? 0 : 1,
+			status: plannerRowStatus(manifest),
 			usage: manifest.plannerUsage ? { ...manifest.plannerUsage } : { requests: 0, tokens: 0, cost: 0 },
 			findings: 0,
 			dispositions: emptyTally(),
@@ -312,7 +333,7 @@ export function summarizeCouncilRun(
 		// mode there is no child and every adjudication turn is one request, so requests are attempts,
 		// a reading that only holds because no advisor traffic is folded into a live session's turn.
 		attempts: delegated ? (manifest.adjudicator.agentIds?.length ?? 0) : (manifest.adjudicatorUsage?.requests ?? 0),
-		status: adjudicatorStatus(manifest),
+		status: adjudicatorRowStatus(manifest),
 		usage: manifest.adjudicatorUsage ? { ...manifest.adjudicatorUsage } : { requests: 0, tokens: 0, cost: 0 },
 		findings: 0,
 		dispositions: emptyTally(),

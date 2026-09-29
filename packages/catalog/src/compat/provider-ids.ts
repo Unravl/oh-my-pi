@@ -35,6 +35,7 @@ export type KnownProvider =
 	| "google-vertex"
 	| "groq"
 	| "huggingface"
+	| "inferhub"
 	| "kilo"
 	| "kimi-code"
 	| "litellm"

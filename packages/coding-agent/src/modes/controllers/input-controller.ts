@@ -73,6 +73,12 @@ import {
 	cfgTuiMouse,
 } from "../settings";
 import { cfgHideThinkingBlock } from "../../session/settings";
+import {
+	cancelAdjudicatingCouncil,
+	councilStreamingBehavior,
+	noteCouncilDeferral,
+	toggleCouncilExpansion,
+} from "./input-controller.fork";
 
 /**
  * Slash commands that may carry secrets in their arguments should never be
@@ -106,13 +112,6 @@ export function shouldSkipHistory(slashText: string): boolean {
 	}
 	return false;
 }
-
-/**
- * Editor notice for a submission that Council's owned adjudication turn pushed
- * behind itself. Steering would splice the text into the judging turn.
- */
-const COUNCIL_ADJUDICATION_DEFERRAL_NOTICE =
-	"Council is judging findings; your message will be delivered after this turn";
 
 interface Expandable {
 	setExpanded(expanded: boolean): void;
@@ -537,12 +536,8 @@ export class InputController {
 				this.ctx.lastEscapeTime = 0;
 				return;
 			}
-			// Once Council has reserved Main's streaming turn for adjudication, Esc
-			// cancels the run rather than leaving coordinator state behind.
-			if (this.ctx.isCouncilAdjudicating()) {
-				this.ctx.cancelCouncilRun();
-				return;
-			}
+			// FORK(council): Esc cancels a Council run that reserved Main's streaming turn for adjudication.
+			if (cancelAdjudicatingCouncil(this.ctx)) return;
 
 			if (this.ctx.loopModeEnabled) {
 				// Esc suspends the loop even mid-iteration: abort the live turn,
@@ -596,11 +591,9 @@ export class InputController {
 				this.ctx.updateEditorBorderColor();
 			} else if (this.ctx.session.isStreaming) {
 				this.#abortStreamingTurn();
-			} else if (this.ctx.hasActiveCouncil()) {
-				// A reviewing/planning Council does not own an unrelated user turn:
-				// streaming won above. Once Main is idle, Council owns Esc before
-				// draft preservation and the double-Esc navigation gesture.
-				this.ctx.cancelCouncilRun();
+			} else if (this.ctx.councilController?.hasActiveCouncil()) {
+				// FORK(council): once Main is idle, Council owns Esc before draft preservation and double-Esc.
+				this.ctx.councilController.cancelCouncilRun();
 			} else if (this.ctx.editor.getText().trim()) {
 				// Esc must not destroy an in-progress draft.
 				this.ctx.lastEscapeTime = 0;
@@ -1083,17 +1076,10 @@ export class InputController {
 				return;
 			}
 
-			// Council owns Main's streaming turn while it adjudicates findings, and a
-			// steer splices user text straight into that judging turn. Resolve the
-			// delivery behavior once here so every Main-bound path below (skill
-			// commands, free text, image-bearing prompts, and the idle-to-streaming
-			// race inside startPendingSubmission) agrees, including a submission that
-			// races Council's turn acquisition. Local-only bash, python, and
-			// extension commands run immediately and keep their current semantics.
-			const mainStreamingBehavior: "steer" | "followUp" = this.ctx.isCouncilAdjudicating() ? "followUp" : "steer";
-
-			// Handle skill commands (/skill:name [args]). Enter matches the free-text
-			// Enter semantics below; Ctrl+Enter routes through `handleFollowUp`.
+			// FORK(council): follow-up instead of steer while Council adjudicates on Main's turn.
+			const mainStreamingBehavior = councilStreamingBehavior(this.ctx);
+			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
+			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
 			if (text && isKnownSkillCommand(this.ctx, text)) {
@@ -1104,12 +1090,14 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+					// FORK(council)
+					noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 					this.ctx.queueCompactionMessage(text, mainStreamingBehavior, images);
 					return;
 				}
+				// FORK(council)
 				if (await this.#invokeSkillCommand(text, mainStreamingBehavior, inputImages, inputImageLinks)) {
-					this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+					noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1160,7 +1148,8 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+				// FORK(council)
+				noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 				this.ctx.queueCompactionMessage(text, mainStreamingBehavior, images);
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
@@ -1192,8 +1181,7 @@ export class InputController {
 				return;
 			}
 
-			// If streaming, use prompt() with the resolved streaming behavior (steer
-			// normally, follow-up while Council owns Main's adjudication turn).
+			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
 				this.ctx.editor.addToHistory(text);
@@ -1206,7 +1194,8 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+				// FORK(council)
+				noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -1261,10 +1250,9 @@ export class InputController {
 				// believed was idle, but a background turn can start in the gap before
 				// `submitInteractiveInput` dispatches it. Steering matches the
 				// streaming-branch Enter (above) and keeps the message from throwing
-				// AgentBusyError on that race. The one background turn that must not be
-				// steered is Council's adjudication, so that race resolves to follow-up
-				// instead.
-				this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+				// AgentBusyError on that race.
+				// FORK(council)
+				noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 				const submission = this.ctx.startPendingSubmission({
 					text,
 					images,
@@ -1282,15 +1270,15 @@ export class InputController {
 				// momentarily idle. The editor already cleared itself on Enter, so
 				// falling through here would silently swallow the message. Submit a
 				// real prompt directly; if a background turn starts in the gap,
-				// `streamingBehavior` preserves the typed-message queueing semantics
-				// instead of throwing AgentBusyError: steering normally, follow-up while
-				// Council owns Main's adjudication turn.
+				// `streamingBehavior: "steer"` preserves the typed-message queueing
+				// semantics instead of throwing AgentBusyError.
 				this.ctx.editor.imageLinks = undefined;
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
 				this.#maybeStartTitleGeneration(text);
-				this.#noteCouncilAdjudicationDeferral(mainStreamingBehavior);
+				// FORK(council)
+				noteCouncilDeferral(this.ctx, mainStreamingBehavior);
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -1340,16 +1328,6 @@ export class InputController {
 				extensionCommandSpace === -1 ? text.slice(1) : text.slice(1, extensionCommandSpace),
 			) !== undefined
 		);
-	}
-
-	/**
-	 * One-line editor notice for a submission deferred behind Council's owned
-	 * adjudication turn. Called only from the paths that actually queue, so
-	 * local-only bash, python, and extension commands stay silent.
-	 */
-	#noteCouncilAdjudicationDeferral(behavior: "steer" | "followUp"): void {
-		if (behavior === "steer") return;
-		this.ctx.showStatus(COUNCIL_ADJUDICATION_DEFERRAL_NOTICE);
 	}
 
 	#maybeStartTitleGeneration(text: string): void {
@@ -2509,15 +2487,9 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		// While a council run is live and its pane is on screen, the expand key
-		// belongs to the pane alone: resizing every transcript block underneath a
-		// HUD the user is trying to read is not what the keystroke meant. Global
-		// behavior is unchanged whenever no council pane is showing.
-		if (this.ctx.hasActiveCouncil() && this.ctx.councilPane.isActive()) {
-			this.ctx.toggleCouncilPaneExpansion();
-			return;
-		}
-		if (this.ctx.hideToolActivity && !this.ctx.hasActiveCouncil()) {
+		// FORK(council): a live Council run's pane owns the expand key.
+		if (toggleCouncilExpansion(this.ctx, this)) return;
+		if (this.ctx.hideToolActivity) {
 			const visibilityKey = this.ctx.keybindings.getDisplayString("app.tools.toggleVisibility");
 			const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";
 			this.ctx.showStatus(`Tool activity is hidden — show it with ${visibilityHint} before expanding`);
@@ -2533,7 +2505,8 @@ export class InputController {
 
 		if (!this.ctx.hideToolActivity) {
 			this.ctx.toolOutputExpanded = false;
-			this.ctx.setCouncilPaneExpanded(false);
+			// FORK(council)
+			this.ctx.councilController?.setPaneExpanded(false);
 		}
 
 		for (const child of this.ctx.chatContainer.children) {
@@ -2556,7 +2529,8 @@ export class InputController {
 
 	setToolsExpanded(expanded: boolean): void {
 		this.ctx.toolOutputExpanded = expanded;
-		this.ctx.setCouncilPaneExpanded(expanded);
+		// FORK(council)
+		this.ctx.councilController?.setPaneExpanded(expanded);
 		for (const child of this.ctx.chatContainer.children) {
 			if (isExpandable(child)) {
 				child.setExpanded(expanded);

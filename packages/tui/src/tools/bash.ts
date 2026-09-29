@@ -4,13 +4,13 @@ import { highlightCode, type Theme } from "../theme/theme";
 import { renderStatusLine } from "../render/status-line";
 import { framedToolCard, type ToolCardSnapshot } from "../render/tool-card";
 import { formatOutputPaneLines } from "../render/output-pane";
+import { bashLiveWallSeconds, formatBashLiveWallFooter } from "./bash.fork";
 import {
 	capPreviewLines,
 	DEFAULT_TERMINAL_PREVIEW_LINES,
 	formatToolWorkingDirectory,
 	previewWindowRows,
 	replaceTabs,
-	resolveLiveElapsedSeconds,
 } from "../render/render-utils";
 import {
 	formatStyledTruncationWarning,
@@ -36,8 +36,6 @@ export interface BashToolDetails {
 	requestedTimeoutSeconds?: number;
 	timeoutDisabled?: boolean;
 	wallTimeMs?: number;
-	/** Epoch ms when the command started; source of the live `Wall:` footer on partial rows. */
-	startedAtMs?: number;
 	/** Exit code of a command that ran to completion but failed (non-zero). */
 	exitCode?: number;
 	/** True when the command was killed by its timeout deadline (not a failure). */
@@ -184,10 +182,6 @@ export interface BashRenderContext {
 	previewLines?: number;
 	/** Timeout in seconds */
 	timeout?: number;
-	/** Epoch ms when the command started; live footer elapsed source. */
-	startedAtMs?: number;
-	/** Frozen clock for committed rows; omit while the block is still live. */
-	nowMs?: number;
 }
 
 /** Caller-supplied shell labels and argument projections. */
@@ -320,7 +314,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			let cachedRawOutput: string | undefined;
 			let cachedIsPartial: boolean | undefined;
 			let cachedPreviewWindow: number | undefined;
-			let cachedLiveWallSeconds: number | undefined;
+			let cachedLiveWallSeconds: number | undefined; // FORK(live-timeout)
 			let cachedSnapshot: ToolCardSnapshot | undefined;
 
 			return framedToolCard(
@@ -338,13 +332,10 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 
 					const isPartial = options.isPartial === true;
 					const previewWindow = previewWindowRows();
-					const startedAtMs = details?.startedAtMs ?? renderContext?.startedAtMs;
-					const liveWallSeconds = resolveLiveElapsedSeconds({
-						isPartial,
-						startedAtMs,
-						nowMs: renderContext?.nowMs,
-						hasFinalWall: details?.wallTimeMs !== undefined,
-					});
+					// FORK(live-timeout): each new elapsed second repaints the cached card.
+					const liveWallSeconds = bashLiveWallSeconds(details, isPartial);
+					if (liveWallSeconds !== cachedLiveWallSeconds) cachedSnapshot = undefined;
+					cachedLiveWallSeconds = liveWallSeconds;
 
 					if (
 						cachedSnapshot !== undefined &&
@@ -353,8 +344,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						cachedExpanded === expanded &&
 						cachedRawOutput === rawOutput &&
 						cachedIsPartial === isPartial &&
-						cachedPreviewWindow === previewWindow &&
-						cachedLiveWallSeconds === liveWallSeconds
+						cachedPreviewWindow === previewWindow
 					) {
 						return cachedSnapshot;
 					}
@@ -393,8 +383,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					}
 					if (wallTimeMs !== undefined) {
 						statsParts.push(`Wall: ${formatWallTimeSeconds(wallTimeMs)}s`);
-					} else if (liveWallSeconds !== undefined) {
-						statsParts.push(`Wall: ${liveWallSeconds}s`);
 					}
 					if (timeoutDisabled) {
 						statsParts.push("Timeout: disabled");
@@ -446,7 +434,12 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						uiTheme,
 					);
 					const outputLines: string[] = [...formatted.lines];
-					if (timeoutLine) outputLines.push(timeoutLine);
+					// FORK(live-timeout): the ticking `Wall:` joins the stats footer while the command runs.
+					const statsLine =
+						liveWallSeconds === undefined
+							? timeoutLine
+							: formatBashLiveWallFooter(statsParts, liveWallSeconds, uiTheme);
+					if (statsLine) outputLines.push(statsLine);
 					if (warningLine) outputLines.push(warningLine);
 
 					const snapshot: ToolCardSnapshot = {
@@ -468,7 +461,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					cachedRawOutput = rawOutput;
 					cachedIsPartial = isPartial;
 					cachedPreviewWindow = previewWindow;
-					cachedLiveWallSeconds = liveWallSeconds;
 					cachedSnapshot = snapshot;
 					return snapshot;
 				},
@@ -481,7 +473,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						cachedRawOutput = undefined;
 						cachedIsPartial = undefined;
 						cachedPreviewWindow = undefined;
-						cachedLiveWallSeconds = undefined;
 					},
 				},
 			);

@@ -10,7 +10,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../modes/types";
 import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "@oh-my-pi/pi-tui/overlays/copy-targets";
-import { formatAdvisorModelLabel } from "../session/agent-session";
+import { formatAdvisorModelLabel } from "../session/session-advisors.fork";
 import { restartBrowserForModeChange } from "../tools/browser";
 import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import { openPath } from "../utils/open";
@@ -74,6 +74,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		getTuiAutocompleteDescription: runtime => {
 			const stats = runtime.ctx.session.getAdvisorStats();
 			if (stats.active && stats.advisors.length > 1) return `Advisor: on (${stats.advisors.length} advisors)`;
+			// FORK(advisor-marker): the advisor label carries its effort marker.
 			if (stats.active && stats.model)
 				return `Advisor: on (${formatAdvisorModelLabel(stats.model, stats.advisors[0]?.effort)})`;
 			if (stats.configured) return "Advisor: configured, no model";

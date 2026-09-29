@@ -1,5 +1,9 @@
 import { parsePlanSections } from "@oh-my-pi/pi-tui/overlays/plan-toc";
-import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
+import {
+	buildOutputValidator,
+	type BuildOutputValidatorResult,
+	summarizeValidationFailure,
+} from "../tools/output-schema-validator";
 import { COUNCIL_MAX_ACTIVE_REVIEWERS } from "./config";
 
 export const COUNCIL_PLAN_HEADINGS = [
@@ -327,8 +331,23 @@ export class CouncilSchemaValidationError extends Error {
 	}
 }
 
+/**
+ * Validators per schema object, memoized: every call site passes a module-level schema constant, so
+ * repeated report/adjudication/consult validations reuse one derived validator instead of
+ * rebuilding the JSON-Schema pipeline each time. A `WeakMap` keeps the constants collectable.
+ */
+const schemaValidators = new WeakMap<object, BuildOutputValidatorResult>();
+
 function validateSchema<T>(schema: unknown, candidate: unknown, label: string): T {
-	const { validator, error } = buildOutputValidator(schema);
+	if (typeof schema !== "object" || schema === null) {
+		throw new CouncilSchemaValidationError(`${label} schema is unusable: schema is not an object`);
+	}
+	let built = schemaValidators.get(schema);
+	if (built === undefined) {
+		built = buildOutputValidator(schema);
+		schemaValidators.set(schema, built);
+	}
+	const { validator, error } = built;
 	if (error || !validator) {
 		throw new CouncilSchemaValidationError(`${label} schema is unusable: ${error ?? "no validator"}`);
 	}

@@ -117,13 +117,6 @@ export const PREVIEW_LIMITS = {
 /** Default number of terminal output rows shown before expansion. */
 export const DEFAULT_TERMINAL_PREVIEW_LINES = 10;
 
-/**
- * Marker appended to the model cell of an agent whose turns a live advisor
- * watches. Shared by the status line's model segment and the Council
- * pane/stats roster. Feed rows (task/eval/HUD/hub jobs) use the advisor eye
- * via {@link formatFeedModelBadge} instead.
- */
-export const ADVISOR_MARKER = "++";
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
 export const FENCE_RE = /^( {0,3})([`~]{3,})/;
 
@@ -217,13 +210,7 @@ export function expandKeyHint(): string {
 // =============================================================================
 // Text Truncation Utilities
 // =============================================================================
-/**
- * Keep both ends of a single-line label without splitting wide characters, e.g.
- * `anthropic/cl…-sonnet-4-5`. Prefer this over {@link truncateToWidth} when the
- * tail carries identity a trailing ellipsis would eat (model ids, versions,
- * hashes). Input must be plain text: escape sequences are iterated as ordinary
- * code points, so sanitize (or {@link previewLine}) before calling.
- */
+/** Keep both ends of a single-line label without splitting wide characters. */
 export function truncateMiddleToWidth(text: string, maxWidth: number): string {
 	const width = visibleWidth(text);
 	if (width <= maxWidth) return text;
@@ -277,19 +264,6 @@ export function getDomain(url: string): string {
 // =============================================================================
 
 export { formatAge, formatBytes, formatCount, formatDuration, formatNumber, pluralize } from "@oh-my-pi/pi-utils";
-
-/** Whole-second elapsed for a live timeout footer. Frozen `nowMs` wins so committed rows cannot drift. */
-export function resolveLiveElapsedSeconds(args: {
-	isPartial: boolean;
-	startedAtMs?: number;
-	nowMs?: number;
-	hasFinalWall?: boolean;
-}): number | undefined {
-	if (!args.isPartial || args.hasFinalWall) return undefined;
-	if (typeof args.startedAtMs !== "number" || !Number.isFinite(args.startedAtMs)) return undefined;
-	const now = typeof args.nowMs === "number" && Number.isFinite(args.nowMs) ? args.nowMs : Date.now();
-	return Math.floor(Math.max(0, now - args.startedAtMs) / 1000);
-}
 
 // =============================================================================
 // Theme Helper Utilities

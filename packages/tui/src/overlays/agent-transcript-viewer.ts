@@ -22,7 +22,7 @@ import { routeSgrMouseInput } from "../mouse";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { KeyId } from "../app-keybindings";
 import type { MessageRenderer } from "../chat/extension-types";
-import type { ChatTranscriptBuilderDeps } from "../chat/chat-transcript-builder";
+import type { CustomComponentFactory } from "../chat/chat-transcript-builder.fork";
 import type { AgentLifecycleLike } from "./agent-hub-types";
 import type { AgentHubRegistry, AgentStatus } from "./agent-hub-types";
 import type { SessionMessageEntryLike } from "../chat/transcript-entry";
@@ -66,8 +66,7 @@ export interface AgentTranscriptViewerDeps {
 	/** Whether the active registry entry came from a built-in factory. */
 	isBuiltInTool?: (name: string) => boolean;
 	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
-	/** Host-specific custom-message components (e.g. fork council cards) built for the transcript. */
-	getCustomComponent?: ChatTranscriptBuilderDeps["getCustomComponent"];
+	getCustomComponent?: CustomComponentFactory; // FORK(council): host council cards
 	cwd: string;
 	hideThinkingBlock?: () => boolean;
 	proseOnlyThinking?: () => boolean;
@@ -179,8 +178,8 @@ export class AgentTranscriptViewer implements Component {
 			getTool: deps.getTool,
 			isBuiltInTool: deps.isBuiltInTool,
 			getMessageRenderer: deps.getMessageRenderer,
+			getCustomComponent: deps.getCustomComponent, // FORK(council)
 			cwd: deps.cwd,
-			getCustomComponent: deps.getCustomComponent,
 			hideThinkingBlock: deps.hideThinkingBlock,
 			proseOnlyThinking: deps.proseOnlyThinking,
 			requestRender: deps.requestRender,
@@ -200,9 +199,10 @@ export class AgentTranscriptViewer implements Component {
 		this.#pollTimer.unref?.();
 	}
 
-	/** Transcript-only, aborted-agent, and advisor refs are read-only. */
+	/** Advisor and aborted-agent transcripts are read-only. */
 	get #sendable(): boolean {
 		const ref = this.#deps.registry.get(this.#deps.agentId);
+		// FORK(council): inspect-only (transcript-only) refs are read-only too.
 		if (!ref || ref.kind === "advisor" || ref.inspectOnly || ref.status === "aborted") return false;
 		return Boolean(this.#deps.remote || this.#deps.lifecycle);
 	}
@@ -542,6 +542,7 @@ export class AgentTranscriptViewer implements Component {
 		this.#editor?.setText("");
 		if (!trimmed) return;
 		this.#notice = undefined;
+		// FORK(council): never send to an inspect-only (or vanished) transcript.
 		const ref = this.#deps.registry.get(this.#deps.agentId);
 		if (!ref || ref.inspectOnly) {
 			this.#notice = "This transcript is inspect-only.";
@@ -588,7 +589,7 @@ export class AgentTranscriptViewer implements Component {
 		// returned raw and the browser adds the one-column inset.
 		const { contentWidth, chromeWidth } = context;
 		const ref = this.#deps.registry.get(this.#deps.agentId);
-		if (ref?.inspectOnly) this.#editor = undefined;
+		if (ref?.inspectOnly) this.#editor = undefined; // FORK(council): drop the input box once inspect-only
 
 		const headerLines = this.#headerLines(ref?.status, ref?.kind, ref?.parentId);
 		const footerLines = this.#footerLines();

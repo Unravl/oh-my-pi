@@ -46,38 +46,12 @@ const CODEX_GPT_5_6_1M_SLUGS: ReadonlySet<string> = new Set(["gpt-5.6-luna", "gp
  * resolve.
  */
 const CODEX_WORKER_SUFFIX = "-wm";
-const CODEX_REMOTE_COMPACTION = {
+export const CODEX_REMOTE_COMPACTION = {
+	// FORK(gpt-6-seeds): read by scripts/generate-models.fork.ts
 	enabled: true,
 	api: "openai-codex-responses",
 	v2StreamingEnabled: true,
 } as const;
-
-/**
- * Curated Codex seed for `gpt-6-astra` ("GPT-6 Astra"), kept so a catalog
- * regeneration without a Codex OAuth fetch still bundles the SKU offline.
- * Deduped behind upstream entries and never synthesized into live discovery:
- * the per-account `/models` fetch and its multi-account union report only what
- * the backend advertises. Transport-only fields here; model policy (pricing,
- * thinking, compat) is rule-owned and resolved via
- * `resolveModelPolicy`/`buildModel` at build time.
- */
-export const CODEX_CURATED_FALLBACK_MODELS: readonly ModelSpec<"openai-codex-responses">[] = [
-	{
-		id: "gpt-6-astra",
-		name: "GPT-6 Astra",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
-		baseUrl: CODEX_BASE_URL,
-		reasoning: true,
-		input: ["text", "image"],
-		// Subscription Codex pricing is rule-owned (`providers/openai-codex.kdl`
-		// cost-patch) and corrected at build time.
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		remoteCompaction: CODEX_REMOTE_COMPACTION,
-		contextWindow: 272_000,
-		maxTokens: 128_000,
-	},
-];
 
 const codexReasoningPresetSchema = type({
 	"effort?": "unknown",

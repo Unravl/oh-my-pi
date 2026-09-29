@@ -249,6 +249,7 @@ The status line's `cost` segment appends **↑** for peak or **↓** for off-pea
 An explicit model `cost` in `models.yml`, including `modelOverrides`, is a flat-price override and disables inherited time-based pricing for that model. Omitting `cost` preserves catalog pricing. `models.yml` does **not** accept a `timeBased` schedule; that metadata belongs to the catalog's [KDL pricing rules](../packages/catalog/src/compat/rules/README.md#time-based-pricing).
 
 A custom model in `models.yml` that omits `cost` inherits its reference row's card, schedule included. That lookup is keyed by model id and prefers the row with the widest limits, so `deepseek-v4-flash` resolves to a reseller's flat card while `deepseek-flash` resolves to the scheduled first-party one. Discovered proxy and gateway models are the opposite case: their pricing is provider-specific and rarely matches the bundled catalog, so discovery keeps them at a local-unknown zero cost and no tariff applies to them.
+
 ## Runtime discovery integration
 
 ### Implicit Ollama discovery
@@ -461,8 +462,6 @@ Built-in roles are grouped in the model picker:
 - **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, and `advisor`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
 - **Model-kind roles:** `image`, `web`, `speech`, `dictation`, and `judge`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, and judgment runners respectively. The `judge` role also accepts tiny and chat models.
 
-The default Council roster separately uses the custom role ids `council1` through `council4`; assign one `modelRoles` selector to each enabled member. The `tiny` role overrides the online model used for lightweight background tasks (session titles, memory, `auto`-thinking difficulty classification, unexpected-stop detection); when unset, these fall back to `@smol`. Pick roles in `/models`.
-
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
 
 The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
@@ -484,25 +483,6 @@ Related settings:
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches.
-
-### Council roles in Model Hub
-
-The **Roles** view in Model Hub has a **Roles & Council** section. Its ordered roster defaults to enabled `council1` through `council4`; each member gets one model selector through the corresponding `modelRoles` entry. Roster slots display as `Reviewer 1`…`Reviewer N` (a `modelTags[role].name` overrides that in this editor only); the durable ids stay `councilN`, so `modelRoles`, `council.members`, and `@councilN` selectors are unaffected. From this section you can assign a model, enable or disable a member, reorder members, set a member's review round with `r`, or edit the roster. `/council config` opens the section directly.
-
-Two reserved lead roles sit above the roster and are assigned the same way:
-
-- `modelRoles.planner` drives the planning child. Unassigned, it falls back to the `slow` role, which is the historical behaviour.
-- `modelRoles.adjudicator` delegates judging to a pinned child agent. Unassigned, your main session adjudicates in-session, which is the historical behaviour.
-
-`planner` and `adjudicator` are reserved: neither can be used as a `council.members` role id.
-
-The roster itself is stored only in global `council.members`; `council.rounds` selects one or two review rounds. Each member may carry an optional `round: 1 | 2`; omitting it runs that member in every configured round. A member pinned above the configured round count is preserved and shown in the Hub under a muted group, but it never runs, is never credential-checked, and never marks a run degraded. Every configured round must have at least one enabled member, or the dispatch refuses before spend. At most 64 members may be active (enabled and serving a configured round) at once; the Hub refuses a mutation that would cross that line.
-
-Before `/council <task>` dispatches any model, every enabled, active member must have exactly one resolvable, available selector. A missing or unavailable member blocks the whole dispatch before spend rather than silently shrinking the roster.
-
-Three per-role advisor toggles (`council.advisor.planner`, `council.advisor.reviewers`, `council.advisor.adjudicator`) attach a live advisor, on the `advisor` model role, to that role's turns. Council children run under a read-only tool surface, and an advisor inside one is clamped to that same allowlist — an advisor configured with `write`, `edit`, or `bash` gets none of them there. Advisor spend is charged to the role it watches, so the pre-spend line and the final stats table stay reconciled. `council.advisor.adjudicator` applies only to a delegated adjudicator; a main-session adjudicator follows the global `advisor.enabled`.
-
-See [Council](./council.md) for what a run actually does with these assignments: the run lifecycle, preflight refusals, adjudication modes, artifacts, and resume rules.
 
 Global `enabledModels` and `disabledProviders` entries may also be scoped to a path prefix:
 

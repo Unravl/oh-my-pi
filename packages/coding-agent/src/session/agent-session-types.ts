@@ -128,13 +128,6 @@ export interface InitialRetryFallbackState {
 	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
 	pinned?: boolean;
 }
-/**
- * Immutable per-session policy for model changes initiated by recovery or
- * usage routing. Explicit user-driven model changes remain available.
- */
-export interface ModelSwitchPolicy {
-	readonly allowAutomaticSwitches: boolean;
-}
 
 /** Dependencies and initial state used to construct an AgentSession. */
 export interface AgentSessionConfig {
@@ -143,8 +136,6 @@ export interface AgentSessionConfig {
 	codeModeState?: { namespacesInfo?: unknown };
 	sessionManager: SessionManager;
 	settings: Settings;
-	/** Exact ToolSession assembled by the SDK and shared by every mounted tool. */
-	toolSession?: ToolSession;
 	/**
 	 * Live extension-root policy inherited from the owning session. Subagents use
 	 * this provider so explicit roots, discovery mode, configured roots, and
@@ -181,8 +172,6 @@ export interface AgentSessionConfig {
 	thinkingLevelCeiling?: Effort;
 	/** Retry chain ownership when startup selected one of its fallback entries. */
 	initialRetryFallback?: InitialRetryFallbackState;
-	/** Construction-time policy for automatic model substitution. Defaults to allowed. */
-	modelSwitchPolicy?: Readonly<ModelSwitchPolicy>;
 	/** Prewalk from the starting model to a fast/cheap target after implementation begins. */
 	prewalk?: Prewalk;
 	/** Force read-only plan mode at start, auto-approve, then switch to the target. */

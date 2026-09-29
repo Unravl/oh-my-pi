@@ -1,0 +1,12 @@
+// FORK(gpt-6-seeds): local-only wire compat for "openai-codex" (no catalog nodes;
+// the catalog entry and GPT-6 seed rows live in `openai-codex.kdl`).
+//
+// OpenAI enabled a 1M window for subscription Codex (2026-08-16) and GPT-6
+// rides the same subscription window, but the Codex model registry may still
+// report the stale 272000 figure, so it gets floored for the 6-series too.
+
+provider "openai-codex" {
+	models "gpt-6-sol" "gpt-6-luna" {
+		context-window-floor 1000000
+	}
+}

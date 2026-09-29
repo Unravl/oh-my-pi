@@ -10,8 +10,6 @@ import { canonicalKeyId } from "./keybindings";
 /** Effective keybinding operations used to render the hotkey reference. */
 export interface HotkeysMarkdownBindings {
 	keybindings: Pick<KeybindingsManager, "getDisplayString" | "getKeys" | "matchesCanonical">;
-	/** A council run is live and its pane is on screen, which overloads the expand and scroll chords. */
-	councilActive?: boolean;
 }
 
 function hotkeyLabel(bindings: HotkeysMarkdownBindings, action: AppKeybinding): string {
@@ -83,11 +81,6 @@ export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings): string 
 		`| \`${hotkeyLabel(bindings, "app.plan.toggle")}\` | Toggle plan mode |`,
 		`| \`${hotkeyLabel(bindings, "app.history.search")}\` | Search prompt history |`,
 		`| \`${hotkeyLabel(bindings, "app.tools.expand")}\` | Toggle tool output expansion |`,
-		...(bindings.councilActive
-			? [
-					`| \`${hotkeyLabel(bindings, "app.tools.expand")}\` / \`PgUp\` / \`PgDn\` / \`Shift+Up\` / \`Shift+Down\` / \`Esc\` | Council pane (live run): expand or collapse, scroll while expanded, cancel the run |`,
-				]
-			: []),
 		`| \`${hotkeyLabel(bindings, "app.tools.toggleVisibility")}\` | Toggle tool activity visibility |`,
 		`| \`${hotkeyLabel(bindings, "app.thinking.toggle")}\` | Toggle thinking block visibility |`,
 		`| \`${hotkeyLabel(bindings, "app.editor.external")}\` | Edit message in external editor |`,

@@ -74,7 +74,6 @@ function createLoopContext(options: {
 		fileSlashCommands: new Set<string>(),
 		isBashMode: false,
 		isPythonMode: false,
-		isCouncilAdjudicating: () => false,
 		focusedAgentId: undefined,
 		compactionQueuedMessages: [],
 		locallySubmittedUserSignatures: new Set<string>(),

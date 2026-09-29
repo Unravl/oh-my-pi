@@ -3,7 +3,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
 import * as modelResolver from "../config/model-resolver";
-import { councilRoleLabel } from "../config/model-roles";
+import { councilRoleLabel } from "../config/model-roles.fork";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import reviewLens from "../prompts/council/lens.md" with { type: "text" };
@@ -41,6 +41,7 @@ import {
 	type CouncilRunOrigin,
 	councilResumeRosterLimitRefusal,
 	DEFAULT_COUNCIL_RUN_ORIGIN,
+	modelIdentity,
 } from "./state";
 import { councilPlanRoot } from "./storage";
 
@@ -154,7 +155,6 @@ export interface CouncilDispatchPlan {
 	publicationTarget: CouncilPublicationTarget;
 	config: CouncilConfig;
 	rounds: CouncilConfig["rounds"];
-	roster: CouncilConfig["members"];
 	/** Enabled members with a non-empty round set, in roster order. Inert members are absent. */
 	members: CouncilResolvedMember[];
 	/** Enabled members parked above the configured round count: configured, never dispatched. */
@@ -163,8 +163,9 @@ export interface CouncilDispatchPlan {
 	adjudicator: CouncilResolvedAdjudicator;
 	/**
 	 * `provider/id` an attached advisor will run on, resolved from the `advisor` model role. Absent
-	 * when no `council.advisor.*` toggle applies to this run, or when the role resolves to nothing —
-	 * in which case the toggle is a silent no-op at runtime and preflight warns instead.
+	 * when no `council.advisor.*` toggle applies to this run, when the origin suppresses advisors
+	 * outright, or when the role resolves to nothing or fails its credential/tool check — in which
+	 * case the toggle is a silent no-op at runtime and preflight warns instead.
 	 */
 	advisorModel?: string;
 	instructions: CouncilInstructionSnapshot;
@@ -204,8 +205,7 @@ function resolvedEffort(
 	let preferred = configured;
 	if (preferred === undefined && settings !== undefined) {
 		preferred =
-			model.thinking?.defaultLevel ??
-			thinking.parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
+			model.thinking?.defaultLevel ?? thinking.parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
 	}
 	const concrete =
 		preferred === thinking.AUTO_THINKING
@@ -297,15 +297,17 @@ async function resolvePinnedRole(
 	return { requestedSelector, resolvedSelector, model: resolved.model, effort };
 }
 
-function modelIdentity(model: Model<Api>): string {
-	return `${model.provider}/${model.id}`;
-}
-
 export interface CouncilDispatchWarningInputs {
 	members: readonly CouncilResolvedMember[];
 	/** Enabled-but-parked members, reported so a pinned round nobody configured is not silent. */
 	inert: readonly CouncilMember[];
 	rounds: number;
+	/** Resolved planner model identity. Sharing a reviewer's model degrades the run. */
+	plannerModel?: string;
+	/** Resolved delegated-adjudicator model identity. Sharing a reviewer's model degrades the run. */
+	adjudicatorModel?: string;
+	/** Resolved advisor model identity. Sharing a reviewer's model is advisory only. */
+	advisorModel?: string;
 }
 
 export interface CouncilDispatchWarnings {
@@ -316,14 +318,42 @@ export interface CouncilDispatchWarnings {
 }
 
 /**
+ * Duplicate-model warnings for a flat member list with no rounds — the consult shape. A dispatch
+ * computes its own round-aware version in {@link councilDispatchWarnings}; a consult runs no rounds,
+ * so there is nothing to attribute a collision to and the plain message is the whole story.
+ */
+function councilDuplicateMemberWarnings(members: readonly CouncilResolvedMember[]): string[] {
+	const labelsByModel = new Map<string, string[]>();
+	for (const member of members) {
+		const identity = modelIdentity(member.model);
+		const label = councilRoleLabel(member.role);
+		const labels = labelsByModel.get(identity);
+		if (labels) labels.push(label);
+		else labelsByModel.set(identity, [label]);
+	}
+	return [...labelsByModel]
+		.filter(([, labels]) => labels.length > 1)
+		.map(([identity, labels]) => `Council reviewers ${labels.join(", ")} resolve to the same model ${identity}.`);
+}
+
+/**
  * Advisory notes, never refusals. The duplicate-model check is per round: two reviewers on the
  * same model in *different* rounds is a deliberate second opinion, not an accidental collision.
+ * One collision between the same reviewers is reported once with the rounds it affects, never as
+ * one line per round.
+ *
+ * Beyond reviewer-vs-reviewer collisions, a lead that shares a reviewer's model degrades the run —
+ * the planner pre-seeds the discussion and a delegated adjudicator grades it, so either one echoing
+ * a reviewer's model means one voice is counted twice — while an advisor sharing a reviewer's model
+ * is advisory only, because the advisor watches rather than contributes a graded answer.
  *
  * Every row names reviewers by their stable label, matching the kickoff preview and the durable
  * run cards; the raw role id stays in the manifest these warnings are written beside.
  */
 export function councilDispatchWarnings(inputs: CouncilDispatchWarningInputs): CouncilDispatchWarnings {
 	const degrading: string[] = [];
+	// Per-round label groups, so a collision is attributed to exactly the rounds it affects.
+	const roundsByCollision = new Map<string, { identity: string; labels: string[]; rounds: number[] }>();
 	for (let round = 1; round <= inputs.rounds; round++) {
 		const labelsByModel = new Map<string, string[]>();
 		for (const member of inputs.members) {
@@ -335,19 +365,57 @@ export function councilDispatchWarnings(inputs: CouncilDispatchWarningInputs): C
 			else labelsByModel.set(identity, [label]);
 		}
 		for (const [identity, labels] of labelsByModel) {
-			if (labels.length > 1) {
-				degrading.push(
-					inputs.rounds > 1
-						? `Council reviewers ${labels.join(", ")} resolve to the same model ${identity} in round ${round}.`
-						: `Council reviewers ${labels.join(", ")} resolve to the same model ${identity}.`,
-				);
-			}
+			if (labels.length < 2) continue;
+			const key = `${identity}\n${labels.join("\n")}`;
+			const collision = roundsByCollision.get(key);
+			if (collision) collision.rounds.push(round);
+			else roundsByCollision.set(key, { identity, labels, rounds: [round] });
 		}
 	}
+	for (const { identity, labels, rounds } of roundsByCollision.values()) {
+		degrading.push(
+			inputs.rounds > 1
+				? `Council reviewers ${labels.join(", ")} resolve to the same model ${identity} in rounds ${rounds.join(", ")}.`
+				: `Council reviewers ${labels.join(", ")} resolve to the same model ${identity}.`,
+		);
+	}
+	// Reviewer labels and rounds keyed by model identity, for the lead-vs-reviewer checks below.
+	const reviewersByModel = new Map<string, { labels: Set<string>; rounds: Set<number> }>();
+	for (const member of inputs.members) {
+		const identity = modelIdentity(member.model);
+		let shared = reviewersByModel.get(identity);
+		if (!shared) {
+			shared = { labels: new Set(), rounds: new Set() };
+			reviewersByModel.set(identity, shared);
+		}
+		shared.labels.add(councilRoleLabel(member.role));
+		for (const round of member.rounds) shared.rounds.add(round);
+	}
+	const crossRole = (identity: string | undefined, role: string): void => {
+		if (identity === undefined) return;
+		const shared = reviewersByModel.get(identity);
+		if (!shared) return;
+		const labels = [...shared.labels].sort();
+		degrading.push(
+			inputs.rounds > 1
+				? `Council ${role} resolves to the same model ${identity} as ${labels.join(", ")} in rounds ${[...shared.rounds].sort((left, right) => left - right).join(", ")}.`
+				: `Council ${role} resolves to the same model ${identity} as ${labels.join(", ")}.`,
+		);
+	};
+	crossRole(inputs.plannerModel, councilRoleLabel(COUNCIL_PLANNER_ROLE));
+	crossRole(inputs.adjudicatorModel, councilRoleLabel(COUNCIL_ADJUDICATOR_ROLE));
 	const advisory = inputs.inert.map(
 		member =>
 			`Council ${councilRoleLabel(member.role)} is pinned to round ${member.round} but only ${inputs.rounds} round(s) are configured; it will not run.`,
 	);
+	if (inputs.advisorModel !== undefined) {
+		const shared = reviewersByModel.get(inputs.advisorModel);
+		if (shared) {
+			advisory.push(
+				`Council advisor resolves to the same model ${inputs.advisorModel} as ${[...shared.labels].sort().join(", ")}.`,
+			);
+		}
+	}
 	return { degrading, advisory };
 }
 
@@ -462,6 +530,8 @@ export interface CouncilResolvedRoster {
 	members: CouncilResolvedMember[];
 	/** Enabled members parked above the configured round count: configured, never dispatched. */
 	inert: CouncilMember[];
+	/** Session id every credential lookup in this resolution ran against. */
+	sessionId: string;
 }
 
 /**
@@ -477,11 +547,12 @@ export interface CouncilResolvedRoster {
 export interface CouncilRosterOptions {
 	scope?: "rounds" | "all";
 	/**
-	 * Whether `council.advisor.reviewers` may attach. Defaults on, so both `/council` and an
-	 * agent-convened dispatch honor the operator's toggle: those runs reconcile into one artifact,
-	 * and the advisor is a deliberate quality knob on that pipeline. Forced off only for a consult,
-	 * where the `advisor` role being a *single shared model* would correlate N answers that are worth
-	 * something only while they stay independent.
+	 * Whether `council.advisor.reviewers` may attach. Defaults on, so `/council` honors the
+	 * operator's toggle: the run reconciles into one artifact, and the advisor is a deliberate
+	 * quality knob on that pipeline. A dispatch at `agent` origin forces this off — AGENTS.md and
+	 * docs/council.md pin that an agent-convened run attaches NO advisor to any child, toggles or
+	 * not — and so does a consult, where the `advisor` role being a *single shared model* would
+	 * correlate N answers that are worth something only while they stay independent.
 	 */
 	advisors?: boolean;
 }
@@ -590,12 +661,12 @@ export async function resolveCouncilRoster(
 		members.push({
 			...entry.member,
 			...resolved,
-			lens: reviewLens,
+			lens: reviewLens.trimEnd(),
 			rounds: entry.rounds,
 			advisor: advisors && config.advisor.reviewers,
 		});
 	}
-	return { config, members, inert };
+	return { config, members, inert, sessionId };
 }
 
 export interface CouncilRepositoryContext {
@@ -663,6 +734,7 @@ export interface CouncilConsultPlan {
 	/** Every enabled reviewer, in roster order. Round pins do not apply; a consult runs no rounds. */
 	members: CouncilResolvedMember[];
 	instructions: CouncilInstructionSnapshot;
+	/** Duplicate-model collisions between reviewers. Advisory rows a consult has no leads to add. */
 	warnings: string[];
 	/** One request per member, in the same order. Deliberately schema-free: a consult answers in prose. */
 	requests: CouncilConsultRequestPolicy[];
@@ -703,9 +775,13 @@ export async function preflightCouncilConsult(
 			`Council consult question exceeds the ${COUNCIL_TASK_CHAR_LIMIT}-character preflight limit.`,
 		);
 	}
-	const { config, members } = await resolveCouncilRoster(host, checkpoint, { scope: "all", advisors: false });
-	const sessionId = host.sessionManager.getSessionId();
-	const warnings: string[] = [];
+	const { config, members, sessionId } = await resolveCouncilRoster(host, checkpoint, {
+		scope: "all",
+		advisors: false,
+	});
+	// No rounds means no per-round attribution: two reviewers on one model is reported as the plain
+	// collision a dispatch would also degrade on. There are no leads or advisor here to collide with.
+	const warnings = councilDuplicateMemberWarnings(members);
 	const { cwd, repoRoot, instructionSnapshot } = await resolveCouncilRepositoryContext(host, checkpoint);
 	const requests: CouncilConsultRequestPolicy[] = [];
 	for (const member of members) {
@@ -781,12 +857,15 @@ export async function preflightCouncilDispatch(
 			`Council task exceeds the ${COUNCIL_TASK_CHAR_LIMIT}-character preflight limit.`,
 		);
 	}
-	// Advisors follow `council.advisor.*` here regardless of origin. A dispatch settles into one
-	// adjudicated artifact, so a shared advisor is the operator's quality knob on that pipeline, not a
-	// correlation across answers that are supposed to stand apart. Only a consult forces them off,
-	// because a consult sells N independent reads and a common advisor would collapse them.
-	const { config, members, inert } = await resolveCouncilRoster(host, checkpoint);
-	const sessionId = host.sessionManager.getSessionId();
+	// Advisors are a command-origin knob only. An agent-convened run is the same shape as a consult:
+	// N independent reads that reconcile into one artifact, and the `advisor` role is a single shared
+	// model whose watch would correlate exactly the answers that are supposed to stand apart. So an
+	// `agent` origin forces every advisor off — roster flags and both leads alike — regardless of
+	// `council.advisor.*`; only a `command` origin honors the toggles.
+	const advisorsAllowed = origin !== "agent";
+	const { config, members, inert, sessionId } = await resolveCouncilRoster(host, checkpoint, {
+		advisors: advisorsAllowed,
+	});
 
 	// An assigned `planner` role pins that model; unassigned keeps the historical `@slow` fallback,
 	// which is the one council selector allowed to go through a role alias. Either way the operator
@@ -808,7 +887,7 @@ export async function preflightCouncilDispatch(
 			remedy: COUNCIL_PLANNER_REMEDY,
 			sessionId,
 		})),
-		advisor: config.advisor.planner,
+		advisor: advisorsAllowed && config.advisor.planner,
 	};
 
 	// Unassigned adjudicator ⇒ the live Main session judges, exactly as before. Only that mode
@@ -833,7 +912,7 @@ export async function preflightCouncilDispatch(
 				remedy: COUNCIL_ADJUDICATOR_REMEDY,
 				sessionId,
 			})),
-			advisor: config.advisor.adjudicator,
+			advisor: advisorsAllowed && config.advisor.adjudicator,
 		};
 	} else if (origin === "agent") {
 		// Main mode is structurally unreachable here: the `convene` tool call is what holds the turn
@@ -847,7 +926,7 @@ export async function preflightCouncilDispatch(
 			resolvedSelector: planner.resolvedSelector,
 			model: planner.model,
 			effort: planner.effort,
-			advisor: config.advisor.adjudicator,
+			advisor: advisorsAllowed && config.advisor.adjudicator,
 		};
 		adjudicatorWarnings.push(
 			`No model is assigned to the \`${COUNCIL_ADJUDICATOR_ROLE}\` role, and an agent-convened run cannot adjudicate in your main session; ${modelIdentity(planner.model)} adjudicates as well as plans. Assign the Council Adjudicator row to separate them.`,
@@ -856,12 +935,15 @@ export async function preflightCouncilDispatch(
 		adjudicator = { mode: "main", ...(await preflightCouncilMainDispatch(host)) };
 	}
 
-	// The advisor a toggle would attach. Resolved once so the pre-spend line can name it and so an
-	// unresolvable `advisor` role is reported rather than silently doing nothing at runtime.
+	// The advisor a toggle would attach. Resolved once so the pre-spend line can name it, then
+	// credential- and tool-checked like every other pinned role: an unresolvable `advisor` role, a
+	// tool-incapable model, or missing credentials all degrade into an "advisor will not attach"
+	// warning — an advisory downgrade, never a dispatch refusal.
 	const advisorRequested =
-		config.advisor.planner ||
-		config.advisor.reviewers ||
-		(adjudicator.mode === "delegated" && config.advisor.adjudicator);
+		advisorsAllowed &&
+		(config.advisor.planner ||
+			config.advisor.reviewers ||
+			(adjudicator.mode === "delegated" && config.advisor.adjudicator));
 	let advisorModel: string | undefined;
 	const advisorWarnings: string[] = [];
 	if (advisorRequested) {
@@ -873,11 +955,30 @@ export async function preflightCouncilDispatch(
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		if (selection) advisorModel = modelIdentity(selection.model);
-		else {
+		if (!selection) {
 			advisorWarnings.push(
 				"A council advisor is enabled but no model is assigned to the `advisor` role; the advisor will not attach.",
 			);
+		} else if (selection.model.supportsTools === false) {
+			advisorWarnings.push(
+				`A council advisor is enabled but the \`advisor\` role model ${modelIdentity(selection.model)} does not support tools; the advisor will not attach.`,
+			);
+		} else {
+			let usable: boolean;
+			try {
+				usable = await assertUsableModelAuth(host.modelRegistry, selection.model, sessionId);
+			} catch (error) {
+				logger.debug("council: advisor credential check failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				usable = false;
+			}
+			if (usable) advisorModel = modelIdentity(selection.model);
+			else {
+				advisorWarnings.push(
+					`A council advisor is enabled but the \`advisor\` role model ${modelIdentity(selection.model)} has no usable credentials; the advisor will not attach.`,
+				);
+			}
 		}
 	}
 
@@ -981,13 +1082,20 @@ export async function preflightCouncilDispatch(
 	let publicationTarget: CouncilPublicationTarget;
 	try {
 		publicationTarget = promisedOutputPath
-			? await publication.resolvePromisedCouncilPublicationTarget(planRoot, promisedOutputPath)
+			? await publication.resolvePromisedCouncilPublicationTarget(planRoot, promisedOutputPath, origin)
 			: await publication.resolveCouncilPublicationTarget(planRoot, task, origin);
 	} catch (error) {
 		throw dispatchError("COUNCIL_PUBLICATION_INVALID", error instanceof Error ? error.message : String(error), error);
 	}
 
-	const dispatchWarnings = councilDispatchWarnings({ members, inert, rounds: config.rounds });
+	const dispatchWarnings = councilDispatchWarnings({
+		members,
+		inert,
+		rounds: config.rounds,
+		plannerModel: modelIdentity(planner.model),
+		...(adjudicator.mode === "delegated" ? { adjudicatorModel: modelIdentity(adjudicator.model) } : {}),
+		...(advisorModel === undefined ? {} : { advisorModel }),
+	});
 	return {
 		task,
 		cwd,
@@ -997,7 +1105,6 @@ export async function preflightCouncilDispatch(
 		publicationTarget,
 		config,
 		rounds: config.rounds,
-		roster: config.members,
 		members,
 		inert,
 		planner,
@@ -1030,4 +1137,21 @@ export function assertCouncilResumeRosterWithinLimit(
 ): void {
 	const refusal = councilResumeRosterLimitRefusal(manifest);
 	if (refusal !== undefined) throw dispatchError("COUNCIL_CONFIG_INVALID", refusal);
+}
+
+/**
+ * Whether a settled council child ran on the model it was pinned to.
+ *
+ * A child that never reported a resolved model, used the authentication fallback, or was steered
+ * onto a retry-fallback model has violated its pin; anything else matches the pinned selector
+ * exactly or with a thinking-effort suffix (`provider/id:high` pins `provider/id`).
+ */
+export function councilChildMatchesPinnedModel(
+	child: { resolvedModel?: string; resolvedModelIsFallback?: boolean; authFallbackUsed?: boolean },
+	expectedModel: string,
+): boolean {
+	if (!child.resolvedModel) return false;
+	if (child.authFallbackUsed) return false;
+	if (child.resolvedModelIsFallback) return false;
+	return child.resolvedModel === expectedModel || child.resolvedModel.startsWith(`${expectedModel}:`);
 }

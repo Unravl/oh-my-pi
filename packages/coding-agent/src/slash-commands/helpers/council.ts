@@ -1,7 +1,7 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { isAuthenticated, kNoAuth } from "../../config/model-registry";
 import { getModelMatchPreferences, resolveCliModel } from "../../config/model-resolver";
-import { councilRoleLabel } from "../../config/model-roles";
+import { councilRoleLabel } from "../../config/model-roles.fork";
 import {
 	COUNCIL_ADJUDICATOR_ROLE,
 	COUNCIL_PLANNER_ROLE,
@@ -14,6 +14,7 @@ import { DEFAULT_COUNCIL_MEMBERS, DEFAULT_COUNCIL_ROUNDS } from "../../council/s
 import type { CouncilCoordinator, CouncilCoordinatorHost, CouncilRunOptions } from "../../council/coordinator";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../../council/coordinator";
 import { type CouncilManifest, councilStateLabel, isCouncilTerminalState } from "../../council/state";
+import { councilCurrentRound } from "../../council/stats";
 import { previewLine, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { COUNCIL_USAGE } from "./council-grammar";
@@ -125,15 +126,11 @@ function isSingleEditAway(token: string, candidate: string): boolean {
 
 /** Stable one-line snapshot used by start, resume, cancel, and status output. */
 export function formatCouncilSnapshot(manifest: CouncilManifest): string {
-	const currentRound =
-		manifest.rounds.find(round => round.status === "running") ??
-		manifest.rounds.find(round => round.status === "pending") ??
-		manifest.rounds.at(-1);
-	const members = currentRound?.members ?? [];
+	const round = councilCurrentRound(manifest);
+	const members = round?.members ?? [];
 	const running = members.filter(member => member.status === "running").length;
 	const succeeded = members.filter(member => member.status === "succeeded").length;
 	const failed = members.filter(member => member.status === "failed").length;
-	const round = currentRound?.round ?? 0;
 	// The first warning verbatim (sanitized, width-bounded) stands in for the rest: an operator
 	// cannot act on a bare count, and the full list would swamp a one-line snapshot.
 	const firstWarning = manifest.warnings[0];
@@ -143,7 +140,11 @@ export function formatCouncilSnapshot(manifest: CouncilManifest): string {
 			: `; warning: ${previewLine(sanitizeText(firstWarning), TRUNCATE_LENGTHS.CONTENT)}${
 					manifest.warnings.length > 1 ? ` (+${manifest.warnings.length - 1} more)` : ""
 				}`;
-	return `Council ${manifest.runId} ${councilStateLabel(manifest.state)} (round ${round}/${manifest.config.rounds}): ${succeeded} of ${members.length} members done, ${running} running, ${failed} failed; plan: local://${manifest.outputPath}${warning}`;
+	return `Council ${manifest.runId} ${councilStateLabel(manifest.state)} (round ${round?.round ?? 0}/${
+		manifest.config.rounds
+	}): ${succeeded} of ${members.length} members done, ${running} running, ${failed} failed; plan: local://${
+		manifest.outputPath
+	}${warning}`;
 }
 
 export function isCouncilRunTerminal(manifest: CouncilManifest): boolean {
@@ -235,6 +236,15 @@ async function runAndHold(
 	}
 }
 
+/**
+ * Whether a resolved model's credential clears the bar for running. `kNoAuth` marks a keyless /
+ * no-auth-needed model — it satisfies the check rather than failing it — so the disjunct reads
+ * "keyless or credentialed", not "unauthenticated".
+ */
+function isCredentialSatisfied(apiKey: string | undefined | null): boolean {
+	return apiKey === kNoAuth || isAuthenticated(apiKey);
+}
+
 /** Resolve one council role to a display string, flagging anything that would block a run. */
 async function describeCouncilRole(
 	runtime: SlashCommandRuntime,
@@ -254,7 +264,7 @@ async function describeCouncilRole(
 	const modelName = `${resolved.model.provider}/${resolved.model.id}`;
 	try {
 		const apiKey = await runtime.session.modelRegistry.getApiKey(resolved.model, sessionId);
-		return apiKey === kNoAuth || isAuthenticated(apiKey)
+		return isCredentialSatisfied(apiKey)
 			? { text: modelName, incomplete: false }
 			: { text: `${modelName} (credentials unavailable)`, incomplete: false };
 	} catch {
@@ -384,16 +394,19 @@ export async function handleCouncilCommand(
 	}
 	if (action.kind === "cancel") {
 		try {
-			const prior = coordinator.snapshot;
-			const pendingSetup = coordinator.setupInFlight;
-			if (pendingSetup) {
+			if (coordinator.setupInFlight) {
 				await coordinator.cancelForSessionTransition();
-				const current = coordinator.snapshot;
-				const createdDuringCancellation =
-					current && (!prior || current.runId !== prior.runId || current.state !== prior.state);
-				await runtime.output(
-					createdDuringCancellation ? formatCouncilSnapshot(current) : "Council setup cancelled before dispatch.",
-				);
+				// Re-read after the cancel resolves: the pre-cancel flag cannot tell a cancelled
+				// preflight from one that progressed into a run while the cancellation drained, so
+				// the phrasing comes from the post-cancel state, not the decision-time snapshot.
+				if (coordinator.setupInFlight) {
+					await runtime.output("Council setup is still in progress after cancel; run /council cancel again.");
+				} else {
+					const settled = coordinator.snapshot;
+					await runtime.output(
+						settled ? formatCouncilSnapshot(settled) : "Council setup cancelled before dispatch.",
+					);
+				}
 			} else {
 				const active = await coordinator.status();
 				if (!active || (isCouncilTerminalState(active.state) && !coordinator.executionInFlight)) {

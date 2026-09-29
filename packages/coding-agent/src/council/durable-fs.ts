@@ -10,7 +10,7 @@
 import * as nodeFs from "node:fs";
 import type * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { hasAnyFsCode } from "@oh-my-pi/pi-utils";
+import { hasAnyFsCode } from "@oh-my-pi/pi-utils/fs-error.fork";
 
 const IS_WINDOWS = process.platform === "win32";
 
@@ -43,6 +43,20 @@ export function isContained(root: string, candidate: string): boolean {
  */
 export function councilTempPath(directory: string, stem: string, token: string): string {
 	return path.join(directory, `.${stem}.${token.replaceAll("-", "").slice(-12)}.tmp`);
+}
+
+/** Age after which `CouncilStorage.list()` sweeps an orphaned staged temp file. */
+export const COUNCIL_TEMP_SWEEP_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * Exact `councilTempPath` filename shape: a leading dot, the target stem, a 12-hex token, `.tmp`.
+ * Staged council temp files are the only dot-prefixed entries a council root ever contains, so the
+ * shape cannot collide with a real artifact.
+ */
+const COUNCIL_TEMP_FILENAME_PATTERN = /^\..+\.[0-9a-f]{12}\.tmp$/;
+
+export function isCouncilTempFilename(name: string): boolean {
+	return COUNCIL_TEMP_FILENAME_PATTERN.test(name);
 }
 
 /**

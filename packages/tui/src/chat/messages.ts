@@ -294,8 +294,6 @@ export interface AdvisorNote {
 	severity?: AdvisorSeverity;
 	/** Which configured advisor produced this note (omitted for the default advisor). */
 	advisor?: string;
-	/** Resolved model of the producing advisor, when the host records it (fork council rosters). */
-	model?: string;
 }
 
 /** Details payload on the batched `advisor` custom message rendered in the transcript. */

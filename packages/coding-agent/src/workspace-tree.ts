@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { FileType, type GlobMatch, listWorkspace } from "@oh-my-pi/pi-natives";
 import { formatAge, formatBytes } from "@oh-my-pi/pi-utils";
+import { assertCompleteWorkspaceScan } from "./workspace-tree.fork";
 
 /** Defaults for the workspace tree shown in the system prompt. */
 const WORKSPACE_DEFAULTS = {
@@ -41,8 +42,6 @@ export interface BuildDirectoryTreeOptions {
 export interface BuildWorkspaceTreeOptions {
 	/** Abort the native workspace scan after this many milliseconds. */
 	timeoutMs?: number;
-	/** Reject scan errors, native truncation, and ambiguous AGENTS.md cap exhaustion instead of returning a partial tree. */
-	strict?: boolean;
 }
 
 /**
@@ -99,14 +98,7 @@ export async function buildWorkspaceTree(cwd: string, options: BuildWorkspaceTre
 			collectAgentsMd: true,
 			timeoutMs: options.timeoutMs,
 		});
-		if (options.strict && result.truncated) {
-			throw new Error(`Workspace scan for ${JSON.stringify(rootPath)} was truncated`);
-		}
-		if (options.strict && result.agentsMdFiles.length >= AGENTS_MD_LIMIT) {
-			throw new Error(
-				`Workspace scan for ${JSON.stringify(rootPath)} reached the ${AGENTS_MD_LIMIT}-file AGENTS.md cap`,
-			);
-		}
+		if (options.strict) assertCompleteWorkspaceScan(rootPath, result); // FORK(council)
 		const tree = assembleTree(rootPath, result.entries, {
 			perDirLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			rootLimit: WORKSPACE_DEFAULTS.perDirLimit,
@@ -119,7 +111,7 @@ export async function buildWorkspaceTree(cwd: string, options: BuildWorkspaceTre
 		});
 		return { ...tree, agentsMdFiles: result.agentsMdFiles };
 	} catch (error) {
-		if (options.strict) throw error;
+		if (options.strict) throw error; // FORK(council): strict scans surface scan errors.
 		return { ...emptyTree(rootPath), agentsMdFiles: [] };
 	}
 }

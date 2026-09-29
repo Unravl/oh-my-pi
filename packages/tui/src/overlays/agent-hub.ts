@@ -28,6 +28,7 @@ import {
 import type { KeyId } from "../app-keybindings";
 import type { MessageRenderer } from "../chat/extension-types";
 import type { AgentLifecycleLike, IrcBusLike } from "./agent-hub-types";
+import type { CustomComponentFactory } from "../chat/chat-transcript-builder.fork";
 import { type AgentRecordLike, type AgentHubRegistry, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { USER_INTERRUPT_LABEL } from "../chat/messages";
 import { shortenPath, truncateToWidth } from "../render/render-utils";
@@ -64,7 +65,6 @@ import {
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import { AgentTranscriptViewer, type AgentTranscriptSource } from "./agent-transcript-viewer";
 import type { AgentRoleDisplay } from "./agent-hub-renderer";
-import type { AgentTranscriptViewerDeps } from "./agent-transcript-viewer";
 import { fuzzyMatch } from "../fuzzy";
 import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
 import { SplitPane } from "../components/layout/split-pane";
@@ -155,8 +155,8 @@ export interface AgentHubDeps<TRecord extends AgentRecordLike = AgentRecordLike>
 	isBuiltInTool?: (name: string) => boolean;
 	/** Extension message renderers for custom messages in the transcript. */
 	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
-	/** Host-specific custom-message components (e.g. fork council cards) for rebuilt transcripts. */
-	getCustomComponent?: AgentTranscriptViewerDeps["getCustomComponent"];
+	/** FORK(council): host-specific custom-message components (council cards) for rebuilt transcripts. */
+	getCustomComponent?: CustomComponentFactory;
 	/** Cwd used by tool renderers for path shortening; defaults to the project dir. */
 	cwd?: string;
 	/** Mirrors the main transcript's thinking-block visibility. */
@@ -303,7 +303,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#getTool: ((name: string) => AgentTool | undefined) | undefined;
 	#isBuiltInTool: ((name: string) => boolean) | undefined;
 	#getMessageRenderer: ((customType: string) => MessageRenderer | undefined) | undefined;
-	#getCustomComponent: AgentTranscriptViewerDeps["getCustomComponent"] | undefined;
+	#getCustomComponent: CustomComponentFactory | undefined; // FORK(council)
 	#cwd: string;
 	#hideThinkingBlock: (() => boolean) | undefined;
 	#proseOnlyThinking: (() => boolean) | undefined;
@@ -339,7 +339,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		this.#getTool = deps.getTool;
 		this.#isBuiltInTool = deps.isBuiltInTool;
 		this.#getMessageRenderer = deps.getMessageRenderer;
-		this.#getCustomComponent = deps.getCustomComponent;
+		this.#getCustomComponent = deps.getCustomComponent; // FORK(council)
 		this.#cwd = deps.cwd ?? getProjectDir();
 		this.#hideThinkingBlock = deps.hideThinkingBlock;
 		this.#proseOnlyThinking = deps.proseOnlyThinking;
@@ -489,7 +489,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			getTool: this.#getTool,
 			isBuiltInTool: this.#isBuiltInTool,
 			getMessageRenderer: this.#getMessageRenderer,
-			getCustomComponent: this.#getCustomComponent,
+			getCustomComponent: this.#getCustomComponent, // FORK(council)
 			cwd: this.#cwd,
 			hideThinkingBlock: this.#hideThinkingBlock,
 			proseOnlyThinking: this.#proseOnlyThinking,
@@ -1490,8 +1490,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#activateAgent(ref: TRecord): void {
 		this.#notice = undefined;
 		const focusAgent = this.#focusAgent;
-		// Aborted agents, advisor refs, and inspect-only refs are read-only
-		// transcripts; open the in-hub viewer instead of failing ensureLive.
+		// Aborted agents and advisor refs are read-only transcripts with no
+		// revivable session; open the in-hub viewer instead of failing ensureLive.
+		// FORK(council): inspect-only refs are read-only transcripts too.
 		if (ref.kind === "advisor" || ref.inspectOnly || ref.status === "aborted" || this.#remote || !focusAgent) {
 			this.openChat(ref.id);
 			return;
@@ -1510,6 +1511,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#reviveSelected(): void {
 		const ref = this.#rows[this.#selectedRow];
 		if (!ref) return;
+		// FORK(council): transcript-only refs have no revivable session.
 		if (ref.inspectOnly) {
 			this.#notice = `"${ref.id}" is inspect-only — cannot be revived.`;
 			this.#requestRender();
@@ -1544,6 +1546,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#killSelected(): void {
 		const ref = this.#rows[this.#selectedRow];
 		if (!ref) return;
+		// FORK(council): transcript-only refs cannot be controlled.
 		if (ref.inspectOnly) {
 			this.#notice = `"${ref.id}" is inspect-only — cannot be killed.`;
 			this.#requestRender();

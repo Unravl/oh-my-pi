@@ -47,9 +47,9 @@ Message peers via `write` with `path: "agent://<id>"` and `content` (broadcast: 
 {{/if}}
 
 Use peer messages only for quick coordination, never long-form content. Address peers by exact roster id; NEVER invent names.
-- Discovery: the roster above shows live (running+idle) peers and a parked count. Read bare `history://` for registered agent transcripts; parked identities are omitted from the roster.
+- Discovery: the roster above shows live (running+idle) peers and a parked count. Read `history://?status=parked` for parked identities; bare `history://` lists registered agent transcripts.
 - Coordination: before editing a file a sibling may own, message that peer. Idle/parked peers wake when messaged.
-- Follow-up: answer the question first, without quoting it. `write agent://<id>` never blocks.
+- Follow-up: answer the question first, without quoting it. `write agent://<id>` sends without waiting; add `?replyTo=<message-id>` to link an answer or `?await=true` to block for one reply.
 - Your final result reaches Main automatically. Message Main only for questions, blockers, or decisions — never progress or completion reports.
 {{/if}}
 

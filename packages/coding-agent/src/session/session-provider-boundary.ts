@@ -2,6 +2,7 @@
 
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -12,18 +13,19 @@ import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
-import { shouldDescribeAttachedImages } from "../utils/image-describe-mode";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
-import { describeAttachedImagesForTextModel, resolveVisionModel } from "../utils/image-vision-fallback";
+import { describeAttachedImagesForTextModel } from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import type { SessionManager } from "./session-manager";
+import { forkImageDescriptionNotice } from "./session-provider-boundary.fork";
 
+import { cfgImagesBlockImages } from "../modes/settings";
 import {
-	cfgImagesDescribeMode,
+	cfgImagesDescribeForTextModels,
 	cfgModelLoopGuardCheckAssistantContent,
 	cfgModelLoopGuardEnabled,
 	cfgProvidersAntigravityEndpoint,
@@ -34,6 +36,7 @@ import {
 
 type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
 
+/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -49,7 +52,6 @@ export interface SessionProviderBoundaryHost {
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	/** Current secret obfuscator; swapped when `secrets.enabled` turns on mid-session. */
 	obfuscator(): SecretObfuscator | undefined;
-	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Owns the transformations at the session/provider boundary. */
@@ -252,27 +254,37 @@ export class SessionProviderBoundary {
 		return normalizeModelContextImages(images, { model: this.#host.model() });
 	}
 
-	/** Builds a hidden vision-role description for attached images. */
+	/** Builds a hidden vision-model description for attachments sent to a text-only model. */
 	async buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
 	): Promise<CustomMessage | undefined> {
+		// FORK(image-describe): images.describeMode `always`/`off` replace the text-model gate below.
+		const forkNotice = forkImageDescriptionNotice(this.#host, normalizedImages, signal);
+		if (forkNotice) return forkNotice;
 		const model = this.#host.model();
-		const shouldDescribe = shouldDescribeAttachedImages({ settings: this.#host.settings, model });
+		const shouldDescribe =
+			!!model &&
+			!sendsImageInputOnWire(model) &&
+			!cfgImagesBlockImages.get(this.#host.settings) &&
+			cfgImagesDescribeForTextModels.get(this.#host.settings);
 		if (!shouldDescribe || !model) return undefined;
-		const describeDeps = {
-			activeModel: model,
-			modelRegistry: this.#host.modelRegistry,
-			settings: this.#host.settings,
-			localProtocolOptions: this.#host.localProtocolOptions(),
-			activeModelString: formatModelString(model),
-			telemetryConfig: this.#host.agent.telemetry,
-			sessionId: this.#host.sessionId(),
-		};
 
 		let blocks: TextContent[];
 		try {
-			blocks = await describeAttachedImagesForTextModel(normalizedImages, describeDeps, signal);
+			blocks = await describeAttachedImagesForTextModel(
+				normalizedImages,
+				{
+					activeModel: model,
+					modelRegistry: this.#host.modelRegistry,
+					settings: this.#host.settings,
+					localProtocolOptions: this.#host.localProtocolOptions(),
+					activeModelString: formatModelString(model),
+					telemetryConfig: this.#host.agent.telemetry,
+					sessionId: this.#host.sessionId(),
+				},
+				signal,
+			);
 		} catch (error) {
 			logger.warn("image attachment vision fallback failed; image left undescribed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -280,28 +292,6 @@ export class SessionProviderBoundary {
 			return undefined;
 		}
 		if (blocks.length === 0) return undefined;
-
-		if (cfgImagesDescribeMode.get(this.#host.settings) === "always") {
-			const visionModel = resolveVisionModel(describeDeps);
-			if (visionModel) {
-				const label = formatModelString(visionModel);
-				const count = blocks.length;
-				this.#host.emitNotice?.(
-					"info",
-					count === 1
-						? `Vision role ${label} described 1 image.`
-						: `Vision role ${label} described ${count} images.`,
-					"images",
-				);
-			} else {
-				this.#host.emitNotice?.(
-					"warning",
-					"images.describeMode is always, but modelRoles.vision is unset or not vision-capable.",
-					"images",
-				);
-			}
-		}
-
 		return {
 			role: "custom",
 			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,

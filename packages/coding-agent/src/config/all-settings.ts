@@ -4,6 +4,7 @@
  * `PLACED_DOMAINS` splice a domain into another domain's rows.
  */
 import { all, type AnySetting, Setting } from "./registry";
+import { FORK_PLACED_DOMAINS } from "./all-settings.fork";
 import * as modesSettings from "../modes/settings";
 import * as sessionSettings from "../session/settings";
 import * as advisorSettings from "../advisor/settings";
@@ -20,10 +21,8 @@ import * as editSettings from "../edit/settings";
 import * as toolsSettings from "../tools/settings";
 import * as lspSettings from "../lsp/settings";
 import * as execSettings from "../exec/settings";
-import * as ircSettings from "../irc/settings";
 import * as evalSettings from "../eval/settings";
 import * as taskSettings from "../task/settings";
-import * as councilSettings from "../council/settings";
 import * as planModeSettings from "../plan-mode/settings";
 import * as goalsSettings from "../goals/settings";
 import * as extensibilitySettings from "../extensibility/settings";
@@ -59,10 +58,8 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	toolsSettings,
 	lspSettings,
 	execSettings,
-	ircSettings,
 	evalSettings,
 	taskSettings,
-	councilSettings,
 	planModeSettings,
 	goalsSettings,
 	extensibilitySettings,
@@ -84,6 +81,8 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 const PLACED_DOMAINS: readonly { domain: Readonly<Record<string, unknown>>; before: AnySetting }[] = [
 	{ domain: liveSettings, before: sessionSettings.cfgProvidersFetch },
 	{ domain: ttsSettings, before: sessionSettings.cfgProvidersFetch },
+	// FORK(council): local settings domains (irc, council) placed via all-settings.fork.ts.
+	...FORK_PLACED_DOMAINS,
 ];
 
 let ordered: readonly AnySetting[] | undefined;

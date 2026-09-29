@@ -1,1 +1,1 @@
-`agent://<id>`: output; nested IDs dotted, `/key/index` JSON path; write = message, `agent://all` broadcast only.
+`agent://<id>`: output; nested IDs dotted, `/key/index` JSON path. Write to message a peer; `?replyTo=<message-id>` links a reply, `?await=true` waits up to `irc.timeoutMs` for that peer's answer. `agent://all` broadcasts without awaiting.

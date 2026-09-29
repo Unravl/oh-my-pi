@@ -27,14 +27,6 @@ import { formatLoginIdentity } from "../../cli/oauth-terminal";
 import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
-import { cfgModelTags } from "../../config/model-settings";
-import {
-	cfgCouncilAdvisorAdjudicator,
-	cfgCouncilAdvisorPlanner,
-	cfgCouncilAdvisorReviewers,
-	cfgCouncilMembers,
-	cfgCouncilRounds,
-} from "../../council/settings";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
@@ -137,6 +129,7 @@ import {
 	cfgTreeFilterMode,
 } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
+import { councilCustomComponentFactory, councilModelHubCallbacks } from "./selector-controller.fork";
 
 const MANUAL_LOGIN_PROMPT = "Paste the authorization code (or full redirect URL), then press Enter:";
 
@@ -599,6 +592,7 @@ export class SelectorController {
 		this.ctx.session.setThinkingLevel(level);
 	}
 
+	// FORK(council): `section: "council"` opens the hub on the Council roster.
 	showModelSelector(options?: { temporaryOnly?: boolean; section?: "council" }): void {
 		if (options?.temporaryOnly) {
 			this.#showModelPicker();
@@ -757,17 +751,17 @@ export class SelectorController {
 	 * untouched underneath. `initialProviderId` preselects a provider's sidebar
 	 * entry — used when reopening the hub after a /login round-trip.
 	 */
+	// FORK(council): `initialSection`
 	#showModelHub(hubOptions: { initialProviderId?: string; initialSection?: "council" }): void {
 		const { ModelHubComponent } = loadModelOverlayComponents();
-		const state: { overlayHandle?: OverlayHandle; hub?: ModelHubComponentType } = {};
 		let closed = false;
 		const done = () => {
 			// Re-entrant guard: cancel paths (Esc, login forward) may race;
 			// the overlay must hide exactly once.
 			if (closed) return;
 			closed = true;
-			state.hub?.dispose();
-			state.overlayHandle?.hide();
+			hub?.dispose();
+			overlayHandle?.hide();
 			this.focusActiveEditorArea();
 			this.ctx.ui.requestRender();
 		};
@@ -976,77 +970,17 @@ export class SelectorController {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
 				},
-				onCouncilRosterChange: members => {
-					try {
-						// Written through verbatim: a salvaged row may still carry the raw malformed `round`
-						// the config has, and normalizing it here would silently repair a pin the user has
-						// not fixed yet.
-						cfgCouncilMembers.set(this.ctx.settings, members);
-						const enabled = members.reduce((count, member) => count + (member.enabled ? 1 : 0), 0);
-						this.ctx.showStatus(`Council roster: ${enabled}/${members.length} enabled`);
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				},
-				onCouncilRoundsChange: rounds => {
-					try {
-						cfgCouncilRounds.set(this.ctx.settings, rounds);
-						this.ctx.showStatus(`Council review rounds: ${rounds}`);
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				},
-				onCouncilAdvisorChange: (scope, enabled) => {
-					try {
-						const setting =
-							scope === "planner"
-								? cfgCouncilAdvisorPlanner
-								: scope === "reviewers"
-									? cfgCouncilAdvisorReviewers
-									: cfgCouncilAdvisorAdjudicator;
-						setting.set(this.ctx.settings, enabled);
-						this.ctx.showStatus(`Council ${scope} advisor: ${enabled ? "on" : "off"}`);
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				},
-				// Display names live in `modelTags` so the durable role id — and every
-				// project-scoped `modelRoles` assignment keyed by it — stays valid.
-				// Clearing the name drops the whole tag entry: this input is its only writer.
-				onRoleDisplayNameChange: (role, name) => {
-					try {
-						const tags = { ...cfgModelTags.get(this.ctx.settings) };
-						if (name === undefined) {
-							if (!Object.hasOwn(tags, role)) return;
-							delete tags[role];
-						} else {
-							tags[role] = { ...tags[role], name };
-						}
-						cfgModelTags.set(this.ctx.settings, tags);
-						this.ctx.showStatus(name === undefined ? `${role} shown by its id` : `${role} shown as ${name}`);
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				},
-				// Flush before removing: the project key must not disappear until the
-				// global roster replacing it is durably on disk. A failed flush throws,
-				// leaving the project roster in place.
-				onCouncilRosterProjectClear: async () => {
-					await this.ctx.settings.flush();
-					const removed = await this.ctx.settings.removeProjectSetting("council.members");
-					this.ctx.showStatus(
-						removed ? "Council roster moved to global config" : "No project-scoped council roster to remove",
-					);
-				},
+				// FORK(council): roster, rounds, advisor, and role display-name persistence.
+				...councilModelHubCallbacks(this.ctx),
 				onCancel: () => done(),
 			},
 			{
-				initialProviderId: hubOptions.initialProviderId,
+				// FORK(council)
 				initialSection: hubOptions.initialSection,
+				initialProviderId: hubOptions.initialProviderId,
 			},
 		);
-		state.hub = hub;
-		state.overlayHandle = this.#showFullscreenMenu(hub);
+		const overlayHandle = this.#showFullscreenMenu(hub);
 	}
 
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
@@ -2256,6 +2190,8 @@ export class SelectorController {
 			getTool: name => this.ctx.session.getToolByName(name),
 			isBuiltInTool: name => this.ctx.session.hasBuiltInTool(name),
 			getMessageRenderer: type => this.ctx.session.extensionRunner?.getMessageRenderer(type),
+			// FORK(council): Council cards in rebuilt transcripts.
+			getCustomComponent: councilCustomComponentFactory(this.ctx),
 			cwd: this.ctx.sessionManager.getCwd(),
 			hideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			proseOnlyThinking: () => this.ctx.proseOnlyThinking,

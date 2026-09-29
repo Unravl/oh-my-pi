@@ -24,7 +24,6 @@ import {
 	formatTitle,
 	previewWindowRows,
 	replaceTabs,
-	resolveLiveElapsedSeconds,
 	shortenPath,
 	truncateToWidth,
 	wrapBrackets,
@@ -95,7 +94,6 @@ interface EvalRenderCellArg {
 }
 
 interface EvalRenderArgs extends EvalRenderCellArg {
-	timeout?: number;
 	cells?: EvalRenderCellArg[];
 	__partialJson?: string;
 }
@@ -105,8 +103,6 @@ interface EvalRenderContext {
 	expanded?: boolean;
 	previewLines?: number;
 	timeout?: number;
-	startedAtMs?: number;
-	nowMs?: number;
 }
 
 interface EvalRenderCell {
@@ -118,23 +114,6 @@ interface EvalRenderCell {
 function normalizeRenderLanguage(value: string | undefined): EvalLanguage {
 	if (value === "js") return "js";
 	return "python";
-}
-
-function evalTimeoutFooter(
-	renderContext: EvalRenderContext | undefined,
-	isPartial: boolean,
-	uiTheme: Theme,
-): string | undefined {
-	const timeoutSeconds = renderContext?.timeout;
-	if (typeof timeoutSeconds !== "number") return undefined;
-	const elapsed = resolveLiveElapsedSeconds({
-		isPartial,
-		startedAtMs: renderContext?.startedAtMs,
-		nowMs: renderContext?.nowMs,
-	});
-	const label =
-		elapsed === undefined ? `Timeout: ${timeoutSeconds}s` : `Wall: ${elapsed}s | Timeout: ${timeoutSeconds}s`;
-	return uiTheme.fg("dim", wrapBrackets(label, uiTheme));
 }
 
 function getRenderCells(args: EvalRenderArgs | undefined): EvalRenderCell[] {
@@ -652,8 +631,11 @@ export const evalToolRenderer = {
 			return labelOutputs ? [uiTheme.fg("dim", `display[${index + 1}]`), ...body] : body;
 		});
 
-		const timeoutFooter = (): string | undefined =>
-			evalTimeoutFooter(options.renderContext, options.isPartial === true, uiTheme);
+		const timeoutSeconds = options.renderContext?.timeout;
+		const timeoutLine =
+			typeof timeoutSeconds === "number"
+				? uiTheme.fg("dim", wrapBrackets(`Timeout: ${timeoutSeconds}s`, uiTheme))
+				: undefined;
 		let warningLine: string | undefined;
 		if (details?.meta?.truncation || details?.meta?.artifactError) {
 			warningLine = formatStyledTruncationWarning(details.meta, uiTheme) ?? undefined;
@@ -679,8 +661,7 @@ export const evalToolRenderer = {
 						options.renderContext?.previewLines ?? EVAL_DEFAULT_PREVIEW_LINES,
 						previewWindowRows(),
 					);
-					const timeoutLine = timeoutFooter();
-					const key = `${expanded}|${previewLines}|${options.spinnerFrame}|${previewWindowRows()}|${timeoutLine ?? ""}`;
+					const key = `${expanded}|${previewLines}|${options.spinnerFrame}|${previewWindowRows()}`;
 					if (cached && cached.key === key && cached.width === width) {
 						return cached.result;
 					}
@@ -769,7 +750,7 @@ export const evalToolRenderer = {
 		);
 
 		if (!combinedOutput && statusLines.length === 0) {
-			const lines = [timeoutFooter(), noticeLine, asyncLine, warningLine].filter(Boolean) as string[];
+			const lines = [timeoutLine, noticeLine, asyncLine, warningLine].filter(Boolean) as string[];
 			return new Text(lines.join("\n"), 0, 0);
 		}
 
@@ -777,7 +758,7 @@ export const evalToolRenderer = {
 			const lines = [
 				uiTheme.fg("dim", "Status"),
 				...statusLines,
-				timeoutFooter(),
+				timeoutLine,
 				noticeLine,
 				asyncLine,
 				warningLine,
@@ -793,7 +774,7 @@ export const evalToolRenderer = {
 			const lines = [
 				styledOutput,
 				...(statusLines.length > 0 ? [uiTheme.fg("dim", "Status"), ...statusLines] : []),
-				timeoutFooter(),
+				timeoutLine,
 				noticeLine,
 				asyncLine,
 				warningLine,
@@ -841,7 +822,6 @@ export const evalToolRenderer = {
 						outputLines.push(truncateToWidth(statusLine, width));
 					}
 				}
-				const timeoutLine = timeoutFooter();
 				if (timeoutLine) {
 					outputLines.push(truncateToWidth(timeoutLine, width));
 				}

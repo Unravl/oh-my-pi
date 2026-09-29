@@ -37,7 +37,6 @@ import { AgentStorage } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction-methods";
 import MODEL_PRIO from "../priority.json" with { type: "json" };
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { IMAGE_DESCRIBE_MODES } from "../utils/image-describe-mode";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import {
 	type AnySetting,
@@ -54,6 +53,7 @@ import {
 import "./all-settings";
 import { cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
 import { cfgShellPath } from "../exec/settings";
+import * as fork from "./settings.fork";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -66,18 +66,6 @@ export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "glo
 export interface RawSettings {
 	[key: string]: unknown;
 }
-
-export type RawSettingLayer = "effective" | "global" | "project";
-
-export type RawSettingInspection =
-	| { configured: false }
-	| {
-			configured: true;
-			/** Raw leaf value, or the malformed parent that blocked traversal to the leaf. */
-			value: unknown;
-			/** The value came from a malformed parent before the requested leaf. */
-			blockedByParent?: true;
-	  };
 
 type YamlContentGeneration = {
 	kind: "content";
@@ -145,10 +133,9 @@ type ProjectSettingsReadResult = {
 	settings: RawSettings;
 	fileSettings: RawSettings;
 	shellPathSource: string | undefined;
-	settingSources: Map<string, string>;
 	/** Files that supplied merged project-level settings items. */
 	sourcePaths: string[];
-	/** Project warnings surfaced for this read; commit with the layer. */
+	/** Project warnings surfaced for this read; commit with the layer as `#projectSettingsWarningsSeen`. */
 	warningsSeen: Set<string>;
 };
 
@@ -199,20 +186,6 @@ function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
 	return current;
 }
 
-function inspectByPath(obj: RawSettings, segments: readonly string[]): RawSettingInspection {
-	let current: unknown = obj;
-	for (const segment of segments) {
-		if (current === null || typeof current !== "object" || Array.isArray(current)) {
-			return { configured: true, value: current, blockedByParent: true };
-		}
-		if (!Object.hasOwn(current, segment)) {
-			return { configured: false };
-		}
-		current = (current as Record<string, unknown>)[segment];
-	}
-	return { configured: true, value: current };
-}
-
 /**
  * Set a nested value in an object by path segments.
  * Creates intermediate objects as needed.
@@ -229,6 +202,22 @@ function setByPath(obj: RawSettings, segments: readonly string[], value: unknown
 	current[segments[segments.length - 1]] = value;
 }
 
+/** Removes the value at `segments`, pruning the parent objects the removal leaves empty. */
+function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
+	const parents: RawSettings[] = [];
+	let current = obj;
+	for (let i = 0; i < segments.length - 1; i++) {
+		const next = current[segments[i]];
+		if (!isRecord(next)) return;
+		parents.push(current);
+		current = next;
+	}
+	delete current[segments[segments.length - 1]];
+	for (let i = parents.length - 1; i >= 0 && Object.keys(current).length === 0; i--) {
+		delete parents[i][segments[i]];
+		current = parents[i];
+	}
+}
 
 /**
  * @throws Error when a leaf of `layer` sits at a path that names no registered setting (typo guard
@@ -272,44 +261,6 @@ interface LayerRefresh {
 	settings: RawSettings;
 	source: string;
 	commit(): void;
-}
-
-/**
- * Delete a nested value by path segments, pruning ancestor records the
- * deletion leaves empty. Returns whether anything was removed.
- */
-function deleteByPath(obj: RawSettings, segments: readonly string[]): boolean {
-	const owners: RawSettings[] = [];
-	let current: RawSettings = obj;
-	for (let i = 0; i < segments.length - 1; i++) {
-		const next = current[segments[i]];
-		if (!isRecord(next)) return false;
-		owners.push(current);
-		current = next;
-	}
-	const leaf = segments[segments.length - 1];
-	if (!Object.hasOwn(current, leaf)) return false;
-	delete current[leaf];
-	for (let i = owners.length - 1; i >= 0; i--) {
-		const child = owners[i][segments[i]];
-		if (!isRecord(child) || Object.keys(child).length > 0) break;
-		delete owners[i][segments[i]];
-	}
-	return true;
-}
-
-/**
- * Record which file declared every path in a project settings layer. Later
- * files overwrite earlier ones so the recorded source matches merge
- * precedence: the file whose value actually survived into `#project`.
- */
-function recordSettingSources(data: RawSettings, prefix: string, filePath: string, sink: Map<string, string>): void {
-	for (const key of Object.keys(data)) {
-		const dotted = prefix ? `${prefix}.${key}` : key;
-		sink.set(dotted, filePath);
-		const value = data[key];
-		if (isRecord(value)) recordSettingSources(value, dotted, filePath, sink);
-	}
 }
 
 /**
@@ -577,13 +528,6 @@ export class Settings {
 	#project: RawSettings = {};
 	/** Last successfully loaded native .omp/config.yml contents. */
 	#projectFileSettings: RawSettings = {};
-	/**
-	 * Dotted setting path → the project config file that declared it, recorded
-	 * in merge order so the winning file is the one reported. Only paths from
-	 * discovered project settings files appear; the native `.omp/config.yml`
-	 * `modelRoles` merge has its own dedicated accessors.
-	 */
-	#projectSettingSources = new Map<string, string>();
 	/** Logical config paths whose malformed targets were moved aside. */
 	#quarantinedYamlTargets = new Map<string, string>();
 	/** Extra config.yml-style overlays passed by CLI */
@@ -849,58 +793,50 @@ export class Settings {
 		return value !== undefined && value !== null;
 	}
 
-	/** Inspect the configured leaf or malformed parent without applying a default. */
-	getRawSetting(path: string, layer: RawSettingLayer = "effective"): RawSettingInspection {
-		const source = layer === "global" ? this.#global : layer === "project" ? this.#project : this.#mergedView();
-		return inspectByPath(source, lookupSetting(path)?.segments ?? path.split("."));
+	// FORK(council): raw-layer inspection, project-setting provenance/removal and the global config path
+	// for the council roster and model hub; helpers live in settings.fork.ts.
+	getRawSetting(path: string, layer: fork.RawSettingLayer = "effective"): fork.RawSettingInspection {
+		return fork.inspectRawSetting(
+			layer === "global" ? this.#global : layer === "project" ? this.#project : this.#mergedView(),
+			path,
+		);
 	}
 
-	/** Project file that supplied a configured setting, when known. */
 	getProjectSettingSource(path: string): string | undefined {
-		return this.#projectSettingSources.get(path);
+		return fork.projectSettingSource(this.#projectSourcePaths, path);
 	}
 
-	/** Remove a project-scoped setting from its source file and active layer. */
-	async removeProjectSetting(path: string): Promise<boolean> {
-		const setting = lookupSetting(path);
-		if (!setting) throw new Error(`Unknown setting "${path}"`);
+	getGlobalConfigPath(): string {
+		return this.#configPath ?? path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
+	}
+
+	async removeProjectSetting(id: string): Promise<boolean> {
+		const setting = lookupSetting(id);
+		if (!setting) throw new Error(`Unknown setting "${id}"`);
 		const segments = setting.segments;
-		if (!inspectByPath(this.#project, segments).configured) return false;
-		const source = this.#projectSettingSources.get(path);
-		if (this.#persist && source) await this.#removeSettingFromProjectFile(source, segments);
-		const previous = setting.get(this);
-		deleteByPath(this.#project, segments);
-		this.#projectSettingSources.delete(path);
-		this.#rebuildMerged();
-		this.#fireIfChanged(setting, previous);
-		return true;
-	}
-
-	async #removeSettingFromProjectFile(filePath: string, segments: readonly string[]): Promise<void> {
-		const extension = path.extname(filePath).toLowerCase();
-		if (extension === ".yml" || extension === ".yaml") {
-			await this.#withYamlWriteLock(filePath, async writePath => {
-				const loaded = await this.#loadYamlIfPresentForWriteLocked(filePath, writePath);
-				if (!loaded.settings || !inspectByPath(loaded.settings, segments).configured) return;
+		if (!fork.inspectByPath(this.#project, segments).configured) return false;
+		const source = fork.projectSettingSource(this.#projectSourcePaths, id);
+		if (this.#persist && source && !fork.isYamlSettingsFile(source)) {
+			await fork.removeSettingFromNonYamlFile(source, segments, deleteByPath);
+		} else if (this.#persist && source) {
+			await this.#withYamlWriteLock(source, async writePath => {
+				const loaded = await this.#loadYamlIfPresentForWriteLocked(source, writePath);
+				if (!loaded.settings || !fork.inspectByPath(loaded.settings, segments).configured) return;
 				deleteByPath(loaded.settings, segments);
 				await this.#writeYamlAtomically(writePath, loaded.settings);
-				this.#quarantinedYamlTargets.delete(filePath);
-				if (filePath === path.join(this.#cwd, ".omp", "config.yml")) {
+				this.#quarantinedYamlTargets.delete(source);
+				if (source === path.join(this.#cwd, ".omp", "config.yml")) {
 					this.#projectFileSettings = structuredClone(loaded.settings);
 				}
 			});
-			invalidateCapabilityFsCache(filePath);
-			return;
+			invalidateCapabilityFsCache(source);
 		}
-		if (extension === ".json") {
-			const parsed: unknown = JSONC.parse(await Bun.file(filePath).text());
-			if (!isRecord(parsed) || !inspectByPath(parsed, segments).configured) return;
-			deleteByPath(parsed, segments);
-			await Bun.write(filePath, `${JSON.stringify(parsed, null, 2)}\n`);
-			invalidateCapabilityFsCache(filePath);
-			return;
-		}
-		throw new Error(`Cannot edit ${filePath} automatically; remove ${segments.join(".")} from it by hand`);
+		const previous = setting.get(this);
+		deleteByPath(this.#project, segments);
+		fork.forgetProjectSettingSource(this.#projectSourcePaths, id);
+		this.#rebuildMerged();
+		this.#fireIfChanged(setting, previous);
+		return true;
 	}
 
 	/**
@@ -1248,7 +1184,6 @@ export class Settings {
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.#global = structuredClone(this.#global);
-
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
@@ -1474,10 +1409,6 @@ export class Settings {
 
 	getAgentDir(): string {
 		return this.#agentDir;
-	}
-
-	getGlobalConfigPath(): string {
-		return this.#configPath ?? path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
 	}
 
 	/**
@@ -2285,7 +2216,6 @@ export class Settings {
 		invalidateCapabilityFsCache(path.join(discoveryCwd, ".claude", "settings.json"));
 		for (const sourcePath of this.#projectSourcePaths) invalidateCapabilityFsCache(sourcePath);
 		let shellPathSource: string | undefined;
-		const settingSources = new Map<string, string>();
 		let merged: RawSettings = {};
 		const sourcePaths: string[] = [];
 		let rejectedWarnings: string[] | undefined;
@@ -2312,16 +2242,15 @@ export class Settings {
 				warningsSeen = new Set(projectWarnings);
 				for (const item of result.items as SettingsCapabilityItem[]) {
 					if (item.level === "project") {
-						const sanitized = dropSettingsGroupShadows(item.data as RawSettings, item.path);
-						merged = this.#deepMerge(merged, sanitized);
-						recordSettingSources(sanitized, "", item.path, settingSources);
+						merged = this.#deepMerge(merged, dropSettingsGroupShadows(item.data as RawSettings, item.path));
 						sourcePaths.push(item.path);
 						if (Object.hasOwn(item.data, "shellPath")) shellPathSource = item.path;
+						// FORK(council): remember which project file declared each path (settings.fork.ts).
+						fork.recordProjectSettingSources(sourcePaths, item.data as RawSettings, item.path);
 					}
 				}
 			}
 		} catch {
-			settingSources.clear();
 			shellPathSource = undefined;
 			// Capability discovery is best-effort; the native project config below
 			// remains authoritative for its model-role layer and must not be hidden.
@@ -2341,7 +2270,6 @@ export class Settings {
 			settings: this.#migrateRawSettings(merged, quarantineInvalid),
 			fileSettings: structuredClone(nativeProject),
 			shellPathSource,
-			settingSources,
 			sourcePaths,
 			warningsSeen,
 		};
@@ -2357,7 +2285,6 @@ export class Settings {
 	#commitProjectRead(result: ProjectSettingsReadResult): void {
 		this.#projectFileSettings = result.fileSettings;
 		this.#projectShellPathSource = result.shellPathSource;
-		this.#projectSettingSources = result.settingSources;
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
 	}
@@ -2556,35 +2483,9 @@ export class Settings {
 		delete raw["inspect_image.mode"];
 		delete raw["inspect_image.timeoutMs"];
 
-		// images.describeForTextModels (boolean) -> images.describeMode (enum).
-		// Explicit user choices are preserved: true -> "auto", false -> "off".
-		// Configs with no legacy key get the new "auto" default. Handles nested
-		// and quoted-dotted sources; the target is always the nested form.
-		const describeImagesObj = isRecord(raw.images) ? (raw.images as Record<string, unknown>) : undefined;
-		const legacyDescribeForTextModels =
-			typeof describeImagesObj?.describeForTextModels === "boolean"
-				? describeImagesObj.describeForTextModels
-				: typeof raw["images.describeForTextModels"] === "boolean"
-					? (raw["images.describeForTextModels"] as boolean)
-					: undefined;
-		if (legacyDescribeForTextModels !== undefined) {
-			if (!describeImagesObj) {
-				raw.images = {};
-			}
-			const target = raw.images as Record<string, unknown>;
-			const flatMode = raw["images.describeMode"];
-			if (target.describeMode === undefined) {
-				target.describeMode =
-					typeof flatMode === "string" && (IMAGE_DESCRIBE_MODES as readonly string[]).includes(flatMode)
-						? flatMode
-						: legacyDescribeForTextModels
-							? "auto"
-							: "off";
-			}
-			delete target.describeForTextModels;
-			delete raw["images.describeForTextModels"];
-			delete raw["images.describeMode"];
-		}
+		// FORK(image-describe): images.describeForTextModels -> images.describeMode migration.
+		fork.migrateImageDescribeMode(raw);
+
 		const taskObj = raw.task as Record<string, unknown> | undefined;
 		const isolationObj = taskObj?.isolation as Record<string, unknown> | undefined;
 

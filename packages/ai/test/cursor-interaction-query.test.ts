@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import { type BlockState, handleServerMessage, type ToolCallState } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-
 import {
 	type AgentClientMessage,
 	AgentClientMessageSchema,

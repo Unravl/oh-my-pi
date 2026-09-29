@@ -21,6 +21,7 @@ import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import { artifactsDirsFromRegistry } from "./registry-helpers";
+import { parseAgentMessageOptions } from "./agent-protocol.fork";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -113,21 +114,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		// Query options apply only to writes; bare agent://<id> keeps the
-		// upstream fire-and-forget behavior.
-		for (const key of url.searchParams.keys()) {
-			if (key !== "replyTo" && key !== "await") throw new Error(`Unknown agent:// message option: ${key}`);
-		}
-		const awaitRaw = url.searchParams.get("await");
-		if (awaitRaw !== null && awaitRaw !== "true" && awaitRaw !== "false")
-			throw new Error('agent:// await must be "true" or "false".');
-		const replyTo = url.searchParams.get("replyTo");
-		if (replyTo === "") throw new Error("agent:// replyTo must be non-empty.");
+		// FORK(irc): `?replyTo=` / `?await=true` message options and awaited sends (agent-protocol.fork.ts).
+		const messageOptions = parseAgentMessageOptions(url);
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		const result = await executeSend(
 			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), settings: session.settings },
-			{ to, message: content, replyTo: replyTo ?? undefined, await: awaitRaw === "true" },
-			context.signal,
+			{ to, message: content, ...messageOptions },
+			context?.signal,
 		);
 		return {
 			content: [

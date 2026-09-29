@@ -22,7 +22,6 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
-	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -53,12 +52,7 @@ import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md
 import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
-import {
-	type CreateAgentSessionOptions,
-	type CreateAgentSessionResult,
-	createAgentSession,
-	discoverAuthStorage,
-} from "../sdk";
+import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage } from "../sdk";
 import type { AgentSession, AgentSessionEvent, Prewalk } from "../session/agent-session";
 import { type ArtifactManager, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
@@ -86,6 +80,16 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { attributeSubagentError } from "./error-attribution";
+import {
+	applyCreatedSubagentSession,
+	captureAdvisorUsage,
+	createIrcWakeReplyLatch,
+	forkRunResultFields,
+	forkSessionInitFields,
+	forkSubagentSessionOptions,
+	resolvePinnableModelOverride,
+	restrictedChildAdvisorOverrides,
+} from "./executor.fork";
 import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
@@ -452,8 +456,6 @@ export interface ExecutorOptions {
 	description?: string;
 	index: number;
 	id: string;
-	/** Transcript-only capability persisted on the AgentRef and session contract. */
-	inspectOnly?: boolean;
 	parentToolCallId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
@@ -475,10 +477,6 @@ export interface ExecutorOptions {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
-	/** Keep the requested model fixed; suppress auth, prewalk, and retry-chain substitutions. */
-	pinModel?: boolean;
-	/** Ignore agent and settings prewalk configuration for this invocation. */
-	suppressPrewalk?: boolean;
 	/** Schema used to validate the final structured completion. */
 	outputSchema?: unknown;
 	/** Enforcement policy for {@link outputSchema}; defaults to legacy permissive behavior. */
@@ -517,12 +515,6 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
-	/**
-	 * Opt a {@link restrictToolNames} child into a live advisor. Without it a restricted child
-	 * forces `advisor.enabled: false`. Either way the advisor's tool slate is clamped to the
-	 * child's own allowlist, so the restriction stays a complete capability boundary.
-	 */
-	advisor?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/**
@@ -1197,15 +1189,9 @@ interface SubagentRunMonitor {
 	takeActiveSession(): AgentSession | null;
 	/** Subscribe the monitor to a session's events. Returns the unsubscribe function. */
 	attach(session: AgentSession): () => void;
-	/**
-	 * Best-effort capture of the last assistant text for cancelled-run salvage, plus the child's
-	 * advisor spend. Called with the live session at teardown on every settle path, which is the
-	 * last point the advisor ledger is readable.
-	 */
+	/** Best-effort capture of the last assistant text for cancelled-run salvage. */
 	captureSalvage(session: AgentSession): void;
 	lastAssistantSalvageText(): string | undefined;
-	/** Advisor spend captured by {@link captureSalvage}; absent when no advisor ever ran. */
-	advisorUsage(): SingleResult["advisorUsage"];
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
 	 * further work started. Source for `yield`'s data-less finalize.
@@ -1251,7 +1237,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		task,
 		assignment,
 		description: args.description,
-		authFallbackUsed: undefined,
 		lastIntent: undefined,
 		recentTools: [],
 		recentOutput: [],
@@ -1314,7 +1299,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let terminalError: string | undefined;
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
-	let advisorUsage: SingleResult["advisorUsage"];
 	// Text of the most recent assistant turn that READ AS A REPORT: it carried
 	// prose and started no further work (no tool call, or only the terminal
 	// `yield`). This — not merely the last assistant message — is what a
@@ -2080,20 +2064,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		} catch {
 			// Salvage is best-effort; partial sessions may not implement it
 		}
-		// The advisor keeps its own ledger, which `progress` never sees. Read it here — the last
-		// point the session is alive on every settle path — so a caller that opted the child into
-		// an advisor can reconcile what it actually spent instead of billing an invisible model.
-		try {
-			const stats = session.getAdvisorStats?.();
-			if (!stats || (stats.messages.assistant === 0 && stats.tokens.total === 0 && stats.cost === 0)) return;
-			advisorUsage = {
-				requests: stats.messages.assistant,
-				tokens: stats.tokens.input + stats.tokens.output + stats.tokens.cacheWrite,
-				cost: stats.cost,
-			};
-		} catch {
-			// Advisor accounting is best-effort; a disposed or advisor-less session reports nothing.
-		}
+		// FORK(council): read the advisor ledger while the session is still alive on every settle path.
+		captureAdvisorUsage(progress, session);
 	};
 
 	return {
@@ -2162,7 +2134,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		attach,
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
-		advisorUsage: () => advisorUsage,
 		lastReportTurnText: () => lastReportTurnText,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -2698,16 +2669,16 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
 		advisor: progress.advisor,
-		authFallbackUsed: progress.authFallbackUsed,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
 		abortReason: finalAbortReason,
 		usage: monitor.hasUsage() ? monitor.accumulatedUsage : undefined,
-		advisorUsage: monitor.advisorUsage(),
 		outputPath,
 		extractedToolData: progress.extractedToolData,
 		retryFailure: progress.retryFailure,
 		outputMeta,
+		// FORK(council): auth-fallback flag and advisor spend for Council accounting.
+		...forkRunResultFields(progress),
 	};
 }
 
@@ -2927,9 +2898,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// running job to block on while this turn finalizes, and the result then
 		// arrives through the ordinary async-result delivery.
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		// FORK(irc): an owner awaiting this peer's reply gets the yield over IRC, not a duplicate wake job.
+		const claimIrcWakeReply = createIrcWakeReplyLatch(id);
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const ownerId = AgentRegistry.global().get(id)?.parentId;
+			// FORK(irc): see claimIrcWakeReply above.
+			if (claimIrcWakeReply(ownerId, wakeSources(records, id))) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
@@ -2980,9 +2955,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, startedPayload);
 
 		turnMonitor.setActiveSession(session);
-		// Advisor liveness is only knowable from the built session (`advisor.enabled`
-		// plus a resolvable advisor-role model), and a parked agent's wake turns run
-		// under the same session, so the marker carries across them.
+		// FORK(advisor-marker): a parked agent's wake turns reuse its session, so the advised marker carries.
 		if (session.isAdvisorActive?.() === true) turnMonitor.progress.advisor = true;
 		const unsubscribeTurn = turnMonitor.attach(session);
 		return async turnError => {
@@ -3498,20 +3471,12 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			// Isolated runs must not expose roots outside the worktree.
 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
-			// A restricted tool surface is a complete capability boundary by default: no
-			// independently-tooled/modelled side agents. An explicit `advisor` opt-in re-enables one,
-			// and `createAgentSession` clamps its tools to this child's own allowlist so the boundary
-			// still holds transitively.
-			...(options.restrictToolNames
-				? options.advisor === true
-					? { "advisor.enabled": true }
-					: { "advisor.enabled": false }
-				: advisorSelection
-					? { "advisor.enabled": true }
-					: undefined),
-			...(advisorSelection?.model && !options.restrictToolNames
+			...(advisorSelection ? { "advisor.enabled": true } : undefined),
+			...(advisorSelection?.model
 				? { modelRoles: { ...settings.getModelRoles(), advisor: advisorSelection.model } }
 				: undefined),
+			// FORK(council): a restricted tool surface is a complete capability boundary; advisor only on opt-in.
+			...restrictedChildAdvisorOverrides(options, advisorSelection, settings),
 		},
 		options.parentServiceTier,
 	);
@@ -3529,11 +3494,11 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 
 	// Add tools if specified
 	let toolNames: string[] | undefined;
-	if (agent.tools !== undefined) {
-		toolNames = [...agent.tools];
+	if (agent.tools) {
+		toolNames = agent.tools;
 		// Auto-include task tool if spawns defined but task not in tools
 		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
-			toolNames.push("task");
+			toolNames = [...toolNames, "task"];
 		}
 	}
 
@@ -3687,27 +3652,23 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
-			const modelResolution = options.pinModel
-				? {
-						...resolveModelOverride(modelPatterns.slice(0, 1), modelRegistry, settings),
-						authFallbackUsed: false,
-					}
-				: await awaitAbortable(
-						resolveModelOverrideWithAuthFallback(
-							modelPatterns,
-							options.parentActiveModelPattern,
-							modelRegistry,
-							settings,
-							id,
-						),
-					);
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
 				explicitThinkingLevel,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
-			} = modelResolution;
+			} = await awaitAbortable(
+				// FORK(council): pinned children resolve only their first pattern, with no auth fallback.
+				resolvePinnableModelOverride(
+					options.pinModel,
+					modelPatterns,
+					options.parentActiveModelPattern,
+					modelRegistry,
+					settings,
+					id,
+				),
+			);
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,
@@ -3715,6 +3676,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				});
 			}
 			if (authFallbackUsed && model) {
+				// FORK(council): surface the auth fallback on progress for Council accounting.
 				progress.authFallbackUsed = true;
 				monitor.scheduleProgress(true);
 				logger.warn("Subagent model has no working credentials; falling back to parent session model", {
@@ -3804,7 +3766,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
 				agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
 			});
-			if (!options.pinModel && !options.suppressPrewalk && prewalkPattern) {
+			// FORK(council): pinned models and explicit tool lists never prewalk.
+			if (prewalkPattern && !options.pinModel && !options.suppressPrewalk) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
@@ -3895,15 +3858,10 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				settings: subagentSettings,
 				model,
 				modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
-				pinModel: options.pinModel,
 				modelPatternAuthFallback:
-					!options.pinModel && !model && modelOverride !== undefined
-						? options.parentActiveModelPattern
-						: undefined,
+					model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
 				modelPatternFallbackRole:
-					!options.pinModel && !model && modelOverride !== undefined
-						? `${SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX}${id}`
-						: undefined,
+					model || modelOverride === undefined ? undefined : `${SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX}${id}`,
 				modelPatternDefaultFallbackChain:
 					model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 				thinkingLevel: effectiveThinkingLevel,
@@ -3971,7 +3929,6 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				parentAgentId: options.parentAgentId,
 				agentId: id,
 				agentDisplayName: agent.name,
-				inspectOnly: options.inspectOnly,
 				agentName: agent.name,
 				expectedAgentRef,
 				enableLsp: lspEnabled,
@@ -3986,6 +3943,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				onFirstChatDispatch: () => {
 					firstChatDispatchAt ??= performance.now();
 				},
+				// FORK(council): model pinning and transcript-only capability.
+				...forkSubagentSessionOptions(options),
 			});
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
@@ -4004,12 +3963,10 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			}
 
 			const hasExistingModelRole = sessionManager.getLastModelChangeRole() !== undefined;
-			const sessionPromise: Promise<CreateAgentSessionResult> = createAgentSession(
-				buildSubagentSessionOptions(sessionManager, null),
-			);
-			let createdSession: CreateAgentSessionResult;
+			const sessionPromise = createAgentSession(buildSubagentSessionOptions(sessionManager, null));
+			let session: AgentSession;
 			try {
-				createdSession = await awaitAbortable(sessionPromise);
+				({ session } = await awaitAbortable(sessionPromise));
 			} catch (err) {
 				// Abort raced session startup. The session may still resolve later
 				// holding live LSP/MCP child processes — dispose it when it does so
@@ -4017,24 +3974,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				void sessionPromise.then(created => created.session.dispose()).catch(() => {});
 				throw err;
 			}
-			const session = createdSession.session;
-			// Only the built session can answer this: the spawn's `advisor.enabled` override is
-			// necessary but not sufficient — the advisor-role model has to resolve too. Stamped on
-			// progress so the task widget marks advised children. Optional-called for the same
-			// reason `getAdvisorStats?.()` below is: a partial session stand-in reports nothing
-			// rather than failing the whole spawn.
-			const advisorActive = session.isAdvisorActive?.() === true;
-			if (advisorActive) progress.advisor = true;
-			const deferredResolution = createdSession.deferredModelResolution;
-			if (deferredResolution) {
-				progress.resolvedModel = deferredResolution.resolvedSelector;
-				progress.authFallbackUsed = deferredResolution.authFallbackUsed;
-				const deferredContextWindow = deferredResolution.resolvedModel.contextWindow;
-				if (deferredContextWindow !== null && deferredContextWindow > 0) {
-					progress.contextWindow = deferredContextWindow;
-				}
-			}
-			if (deferredResolution || advisorActive) monitor.scheduleProgress(true);
+			// FORK(council): advisor marker and deferred model resolution from the built session.
+			await applyCreatedSubagentSession(sessionPromise, progress, () => monitor.scheduleProgress(true));
 			// The SDK records a new session's initial model as the default role.
 			// Pin the child's own chain so a parent default sharing that model
 			// cannot steal its fallback routing. Resumed history keeps its role.
@@ -4160,9 +4101,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
-				authFallbackUsed: progress.authFallbackUsed,
 				readOnly: isReadOnlyAgent(agent),
-				inspectOnly: options.inspectOnly || undefined,
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				advisor: advisorSelection ? (advisorSelection.model ?? "on") : undefined,
@@ -4170,11 +4109,12 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
-				pinModel: options.pinModel || undefined,
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
 				isolated: worktree !== undefined || undefined,
+				// FORK(council): persist auth-fallback, transcript-only, and model-pin contracts for revival.
+				...forkSessionInitFields(options, progress),
 			});
 
 			abortSignal.addEventListener(

@@ -51,7 +51,7 @@ import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { resolveInlineByteCapBudget } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
-
+import { withStartedAtMs } from "./bash.fork";
 import { extractLeadingCdTarget, extractLiteralAndChainSegments, tokenizeShellSegments } from "./shell-tokenize";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -1053,15 +1053,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (timeoutClampNotice) pendingNotices.push(timeoutClampNotice);
 		}
 
-		const startedAtMs = Date.now();
-		const onStreamUpdate: AgentToolUpdateCallback<BashToolDetails> | undefined = onUpdate
-			? update => {
-					onUpdate({
-						...update,
-						details: { startedAtMs, ...update.details },
-					});
-				}
-			: undefined;
+		// FORK(live-timeout): stamp streamed updates with the start time for the live `Wall:` footer.
+		onUpdate = withStartedAtMs(onUpdate);
 
 		if (asyncRequested) {
 			if (!this.session.asyncJobManager) {
@@ -1074,7 +1067,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				timeoutSec,
 				requestedTimeoutSec,
 				notices: pendingNotices,
-				onUpdate: onStreamUpdate,
+				onUpdate,
 				foreground: false,
 				approvalTier,
 			});
@@ -1114,7 +1107,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				timeoutSec,
 				requestedTimeoutSec,
 				notices: pendingNotices,
-				onUpdate: onStreamUpdate,
+				onUpdate,
 				foreground: !startBackgrounded,
 				approvalTier,
 			});
@@ -1289,7 +1282,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				handle = createRaced.handle;
 
 				// Emit partial update so the editor can embed the live terminal card.
-				onStreamUpdate?.({ content: [], details: { terminalId: handle.terminalId } });
+				onUpdate?.({ content: [], details: { terminalId: handle.terminalId } });
 
 				const exitPromise = handle.waitForExit();
 				let exitStatus!: ClientBridgeTerminalExitStatus;
@@ -1376,7 +1369,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						continue;
 					}
 					lastPolledOutput = pollOutput;
-					onStreamUpdate?.({
+					onUpdate?.({
 						content: [{ type: "text", text: bridgeGraphics.push(pollOutput.output) }],
 						details: { terminalId: handle.terminalId },
 					});
@@ -1478,7 +1471,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					filesystem: this.#urlFilesystem(signal, approvalTier).shellFilesystem(),
 					artifactPath,
 					artifactId,
-					onChunk: streamTailUpdates(tailBuffer, onStreamUpdate),
+					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 				});
 		const wallTimeMs = performance.now() - wallTimeStart;
@@ -1513,4 +1506,3 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		});
 	}
 }
-

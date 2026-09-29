@@ -1,5 +1,6 @@
-import { type Component, visibleWidth } from "@oh-my-pi/pi-tui";
+import { type Component, Ellipsis, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { theme } from "@oh-my-pi/pi-tui/theme";
 import {
 	createCachedComponent,
 	formatBadge,
@@ -7,8 +8,6 @@ import {
 	replaceTabs,
 	TRUNCATE_LENGTHS,
 } from "@oh-my-pi/pi-tui/render/render-utils";
-import { Ellipsis, truncateToWidth } from "@oh-my-pi/pi-tui";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 
 /** Collapse a caller-supplied fragment to a single safe, width-bounded display run. */
 function bounded(value: string, max: number): string {

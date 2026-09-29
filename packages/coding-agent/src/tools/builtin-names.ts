@@ -14,6 +14,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"find",
 	"lsp",
 	"checkpoint",
+	// FORK(council): convene tool.
 	"convene",
 	"rewind",
 	"context_notes",

@@ -2,7 +2,7 @@
 
 Council sends one task to an ordered roster of independently configured models, has each of them review it, adjudicates the findings into a single plan, and publishes that plan into the session-local `local://` cache. It is durable: every phase is checkpointed to disk, so an interrupted run can be resumed in the same session.
 
-This guide is the reference for how a run behaves. For the YAML keys see [Settings › Council](./settings.md#council); for how roster roles map onto model selectors see [Models › Council roles in Model Hub](./models.md#council-roles-in-model-hub).
+This guide is the reference for how a run behaves. For the YAML keys see [Settings](#settings); for how roster roles map onto model selectors see [Model Hub](#model-hub).
 
 ## Commands
 
@@ -63,6 +63,77 @@ How many reviewers actually run *simultaneously* is a separate question, governe
 
 A structurally valid manifest recorded by an earlier build with more than 64 roster entries still parses, so its status, history, HUD, and stats keep rendering. It is deliberately not resumable, and the refusal comes from the *artifact*, not from your live configuration: an eligibility check on the persisted roster runs before fresh preflight, so reducing your current roster below 64 does not make that run resumable again. `/council resume` with no id skips it, and its ordinary resume hint is suppressed; `/council resume <run-id>` refuses with `COUNCIL_CONFIG_INVALID` naming the run, the observed reviewer count, and the 64-reviewer limit. It is never reported as corrupt. The recovery is to reduce the active roster and start a new run, not to rewrite durable history.
 
+## Settings
+
+Council runs an independent, ordered model roster over a task, adjudicates the reviews, and publishes one plan to `local://council-<slug>-plan.md` when successful. It creates no file in your working tree. Configure the roster in the global settings file and assign each roster role exactly one model selector through `modelRoles`:
+
+```yaml
+modelRoles:
+  planner: anthropic/claude-opus-4-5
+  adjudicator: openai/gpt-5.5:high
+  council1: anthropic/claude-opus-4-5
+  council2: openai/gpt-5.5:high
+  council3: google/gemini-3.1-pro-preview
+  council4: xai/grok-4
+
+council:
+  members:
+    - role: council1
+      enabled: true
+      round: 1
+    - role: council2
+      enabled: true
+      round: 1
+    - role: council3
+      enabled: true
+      round: 2
+    - role: council4
+      enabled: true
+  rounds: 2
+  mirrorTranscript: true
+  advisor:
+    planner: false
+    reviewers: false
+    adjudicator: false
+```
+
+| Key                           | Type    | Default                                    | Notes                                                                                                                                                                                                                                              |
+| ----------------------------- | ------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `council.members`             | array   | `council1` through `council4`, all enabled | Global-only ordered roster of `{ role, enabled, round? }` entries. Project configuration is rejected. Every enabled, active role must resolve through `modelRoles` to one model. `planner` and `adjudicator` are reserved and cannot be roster ids. At most 64 members may be active at once. |
+| `council.rounds`              | number  | `1`                                        | Number of independent review rounds: `1` or `2`.                                                                                                                                                                                                   |
+| `council.mirrorTranscript`    | boolean | `true`                                     | Live-mirror the turns of a council child that is running alone in its phase into the main transcript. This controls only the live mirror: the blocks write no session entry and are not replayed by a durable transcript rebuild. Use `history://<agent-id>` for the child's own transcript. |
+| `council.advisor.planner`     | boolean | `false`                                    | Attach a live advisor (the `advisor` model role) to the planner. Its tools are clamped to the planner's read-only allowlist and its spend is billed to the planner.                                                                                 |
+| `council.advisor.reviewers`   | boolean | `false`                                    | Same, for every reviewer.                                                                                                                                                                                                                          |
+| `council.advisor.adjudicator` | boolean | `false`                                    | Same, for a delegated adjudicator only. A main-session adjudicator follows the global `advisor.enabled`.                                                                                                                                           |
+| `council.tool`                | boolean | `true`                                     | Expose the agent-callable `convene` tool. `consult` asks every active reviewer one question in parallel; `plan` runs a full adjudicated council and returns the plan as a brief that never enters plan review. Both spend on every configured role. See [Tools › convene](./tools/convene.md). |
+
+A member's optional `round` pins it to that review round; omitting it runs the member in every configured round. A member pinned above `council.rounds` is kept in the roster and shown in the Model Hub, but it never runs, is never credential-checked, and never marks a run degraded. Every configured round must have at least one enabled member, or the run refuses before spend.
+
+`modelRoles.planner` and `modelRoles.adjudicator` are the two council leads. An unassigned `planner` falls back to the `slow` model role; an unassigned `adjudicator` keeps adjudication in your main session, which is the historical behaviour for both. An agent-convened run is the one exception: it cannot adjudicate in your session without deadlocking against its own tool call, so an unassigned `adjudicator` there falls back to the planner's resolved model and warns.
+
+The Model Hub **Roles** view includes a **Roles & Council** section for assigning the two lead models, assigning each member's model, enabling or disabling members, changing their order, setting a member's round with `r`, toggling the three advisors, and editing the roster. `/council config` opens that section.
+
+`/council <task>` starts a run, `/council status`, `/council cancel`, and `/council resume [run-id]` manage it, and `/council config` opens the roster editor. A run dispatches immediately without a confirmation step, and any unavailable enabled member blocks the whole dispatch before model spend rather than silently shrinking the roster.
+
+A successful run publishes exactly one plan, at `local://council-<slug>-plan.md`, and creates nothing in your working tree. The slug is derived deterministically from the task text (a word-aligned 48-character slug), not from a title model.
+
+## Model Hub
+
+The **Roles** view in Model Hub has a **Roles & Council** section. Its ordered roster defaults to enabled `council1` through `council4`; each member gets one model selector through the corresponding `modelRoles` entry. Roster slots display as `Reviewer 1`…`Reviewer N` (a `modelTags[role].name` overrides that in this editor only); the durable ids stay `councilN`, so `modelRoles`, `council.members`, and `@councilN` selectors are unaffected. From this section you can assign a model, enable or disable a member, reorder members, set a member's review round with `r`, or edit the roster. `/council config` opens the section directly.
+
+Two reserved lead roles sit above the roster and are assigned the same way:
+
+- `modelRoles.planner` drives the planning child. Unassigned, it falls back to the `slow` role, which is the historical behaviour.
+- `modelRoles.adjudicator` delegates judging to a pinned child agent. Unassigned, your main session adjudicates in-session, which is the historical behaviour.
+
+`planner` and `adjudicator` are reserved: neither can be used as a `council.members` role id.
+
+The roster itself is stored only in global `council.members`; `council.rounds` selects one or two review rounds. Each member may carry an optional `round: 1 | 2`; omitting it runs that member in every configured round. A member pinned above the configured round count is preserved and shown in the Hub under a muted group, but it never runs, is never credential-checked, and never marks a run degraded. Every configured round must have at least one enabled member, or the dispatch refuses before spend. At most 64 members may be active (enabled and serving a configured round) at once; the Hub refuses a mutation that would cross that line.
+
+Before `/council <task>` dispatches any model, every enabled, active member must have exactly one resolvable, available selector. A missing or unavailable member blocks the whole dispatch before spend rather than silently shrinking the roster.
+
+Three per-role advisor toggles (`council.advisor.planner`, `council.advisor.reviewers`, `council.advisor.adjudicator`) attach a live advisor, on the `advisor` model role, to that role's turns. Council children run under a read-only tool surface, and an advisor inside one is clamped to that same allowlist — an advisor configured with `write`, `edit`, or `bash` gets none of them there. Advisor spend is charged to the role it watches, so the pre-spend line and the final stats table stay reconciled. `council.advisor.adjudicator` applies only to a delegated adjudicator; a main-session adjudicator follows the global `advisor.enabled`.
+
 ## Run lifecycle
 
 ### The twelve states
@@ -75,7 +146,7 @@ A structurally valid manifest recorded by an earlier build with more than 64 ros
 | `awaiting-main`      | waiting for your turn to finish   | Main-mode adjudication is parked, waiting to take your session's turn.     |
 | `adjudicating`       | judging findings                  | The adjudicator (Main or delegated child) holds the turn.                  |
 | `round-transition`   | starting next round               | Round N is adjudicated and written; round N+1 is about to launch.          |
-| `publishing`         | writing the plan                  | Declared and rendered, but see the note below.                             |
+| `publishing`         | writing the plan                  | The final adjudicated plan is being written to the plan root.              |
 | `cancelling`         | cancelling                        | Cancellation accepted; children are draining (up to 5 s).                  |
 | `interrupted`        | interrupted                       | **Terminal.** Stopped before finishing. Resumable.                         |
 | `failed`             | failed                            | **Terminal.** A phase failed. Usually resumable; two codes are not.        |
@@ -84,7 +155,7 @@ A structurally valid manifest recorded by an earlier build with more than 64 ros
 
 The four terminal states latch: once a run is terminal, nothing can move it back to an in-progress state.
 
-`round-transition` is a checkpointed boundary, not a phase children run in; a one-round run never enters it. `publishing` is part of the persisted state vocabulary and every renderer handles it, but a coordinator-driven run does not currently assign it: the publish step executes while the manifest still reads `round-transition` (multi-round) or the last active phase (single-round). Treat it as accepted-but-not-produced.
+`round-transition` is a checkpointed boundary, not a phase children run in; a one-round run never enters it. `publishing` is wired: the coordinator transitions to it immediately before the publication step and settles (`completed` / `completed-degraded`) from there, so a crash during publication leaves the manifest visibly mid-publish rather than mid-adjudication.
 
 `completed-degraded` is a **success** state, not a failure: the plan was published, but at least one reviewer failed or a degrading condition was flagged. Like `completed`, it is terminal and not resumable.
 
@@ -96,7 +167,7 @@ The four terminal states latch: once a run is terminal, nothing can move it back
 2. The **kickoff** line is emitted, naming the planner, the adjudicator and its mode, and each round's reviewers with their models. It precedes every council model request.
 3. The **planner** drafts a plan against your task and the captured instruction snapshot, writing `draft.md`.
 4. For each configured round: the round's **reviewers** run in parallel, each producing `<role>-r<round>.json`; then the **adjudicator** reads the plan plus the bounded report context and returns a revised plan, one disposition per finding, and one grade per reporting reviewer. The result is written as `round<round>.md`. A non-final round then enters `round-transition`.
-5. The final adjudicated plan is **published** to `local://council-<slug>-plan.md`.
+5. The run enters **`publishing`**, and the final adjudicated plan is **published** to `local://council-<slug>-plan.md`.
 6. The run settles as `completed` or `completed-degraded`, emits a terminal lifecycle card, and delivers one summary card with the stats table.
 
 Round 2 uses a different adjudication prompt from round 1 and carries the round-1 revised plan plus its canonical finding ids in the basis, so a delegated adjudicator that never saw round 1 still has the eligible duplicate targets.
@@ -151,6 +222,10 @@ Every council child (planner, reviewer, adjudicator) runs with a fixed five-tool
 A council child therefore **cannot write, edit, run a shell command, spawn a subagent, browse the web, or reach an MCP tool**. A finding that would need a test run or a build to confirm cannot be confirmed by the reviewer that raised it.
 
 This is a prompt contract plus a restricted tool-name set, **not** a sandbox and not data-source or OS-level enforcement. The retained read tools can still address internal URLs, absolute paths, and HTTP sources where those are supported, so "read-only, repository-rooted" describes intent and tool surface rather than an enforced boundary.
+
+### No wall-clock bound
+
+Council children pin no runtime limit of their own: `maxRuntimeMs` is not set on any planner, reviewer, or adjudicator spawn, so the executor's inherited settings apply unchanged. A reviewer is never killed for taking long, however long that is. If a run hangs, the operator's escape is **`Esc`** (or `/council cancel`), which cancels the whole run — there is no per-child timeout knob to turn.
 
 ### The shared reviewer brief
 
@@ -209,7 +284,33 @@ Assign `modelRoles.adjudicator` and a pinned child judges instead. It terminal-y
 
 ### `xd://council`
 
-The write device that carries an adjudication back to a Main-mode run. It is documented in [Resolution devices runtime](./resolve-tool-runtime.md#xdcouncil).
+`xd://council` carries a Council run's adjudication back to the coordinator. `read xd://council` returns its usage hint, unconditionally and regardless of whether a run is active:
+
+```
+Write the JSON adjudication as plain text to xd://council for the active council run.
+```
+
+The body is the raw JSON adjudication, dispatched **unchanged** to the active run's handler — unlike the other [resolution devices](./resolve-tool-runtime.md) (`xd://resolve`, `xd://reject`, `xd://propose`), it is not trimmed:
+
+```json
+{
+  "plan": "## Context\n…",
+  "dispositions": [{ "id": "A1", "disposition": "accepted", "reason": "…", "step": "…" }],
+  "grades": [{ "slot": 1, "grade": "A", "reason": "…" }]
+}
+```
+
+`plan` and `dispositions` are required and `grades` is optional; no other keys are accepted. The plan must carry Council's exact H2 headings, dispositions must match the round's finding ids exactly, `duplicateOf` is valid only on a `duplicate` disposition, and grades must cover exactly the reviewer slots that reported, each at most once.
+
+The handler answers in the same turn so the model can correct itself: `Council adjudication accepted.` on success, `Invalid council adjudication: …` on a rejected payload, `Council adjudication was already accepted.` on a second submission, and `Council adjudication is no longer active.` for a stale generation.
+
+**Availability is Main-adjudication only.** The handler is installed solely by an in-session (`main`-mode) adjudication turn and is cleared as soon as that turn ends. A delegated adjudicator terminal-yields its verdict instead and never installs the handler, so the device is never live for that mode. Because the device rides `write`, Council refuses to dispatch a Main-mode run when `write` is missing from the active tool set (`COUNCIL_WRITE_TOOL_REQUIRED`).
+
+Writing with no handler installed fails with exactly:
+
+```
+No council run is awaiting adjudication.
+```
 
 ## Artifacts and recovery
 
@@ -294,6 +395,8 @@ One footer row is always reserved, so the pane can never drop content without sa
 - **`Ctrl+O`** (`app.tools.expand`) toggles the Council pane instead of transcript tool output, but only while a run is live *and* its pane is on screen. Everywhere else the global behaviour is unchanged.
 - **`Shift+Up` / `Shift+Down`** scroll the pane only when it is expanded and its viewport can actually move. At either extreme the keystroke is not consumed and falls through to `app.message.dequeue`, which shares the `Shift+Up` chord. `PgUp` / `PgDn` scroll an expanded, scrollable pane and are consumed there.
 - **`Esc`** cancels the run. Once Council has reserved your streaming turn for adjudication it takes Esc first; once Main is idle it takes Esc ahead of draft preservation and the double-Esc navigation gesture.
+
+`/hotkeys` adds a Council row while a run is live, so the overloads are visible exactly when they apply.
 
 See [Keybindings](./keybindings.md) for the full chord table.
 
