@@ -207,7 +207,6 @@ export class IrcBus {
 		signal?: AbortSignal,
 		options?: {
 			drainPending?: boolean;
-			liveness?: { registry: AgentRegistry; senderId: string };
 			// FORK(irc): fail the wait when the awaited peer stops without replying.
 			awaitTarget?: IrcAwaitTarget;
 		},
@@ -225,13 +224,7 @@ export class IrcBus {
 		const { promise, resolve, reject } = Promise.withResolvers<IrcMessage | null>();
 		let timer: NodeJS.Timeout | undefined;
 		let onAbort: (() => void) | undefined;
-		let unsubscribeLiveness: (() => void) | undefined;
 		let unsubscribeAwaitTarget: (() => void) | undefined; // FORK(irc)
-
-		const liveness = options?.liveness;
-		const livenessReason = filter.from
-			? `IRC wait aborted: agent "${filter.from}" is not running`
-			: "IRC wait aborted: no running peers remain";
 
 		const settle = (
 			outcome: { kind: "message"; msg: IrcMessage } | { kind: "timeout" } | { kind: "abort"; error: Error },
@@ -250,7 +243,6 @@ export class IrcBus {
 			this.#removeWaiter(agentId, waiter);
 			clearTimeout(timer);
 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-			unsubscribeLiveness?.();
 			unsubscribeAwaitTarget?.(); // FORK(irc)
 		};
 
@@ -281,25 +273,10 @@ export class IrcBus {
 		}
 		waiters.push(waiter);
 
-		if (liveness) {
-			const { registry, senderId } = liveness;
-			const hasRunningSender = (from?: string): boolean =>
-				registry.listVisibleTo(senderId).some(ref => registry.isRunning(ref) && (!from || ref.id === from));
-			const check = filter.from ? () => hasRunningSender(filter.from) : () => hasRunningSender();
-			unsubscribeLiveness = registry.onChange(() => {
-				if (!check()) {
-					settle({ kind: "abort", error: new Error(livenessReason) });
-				}
-			});
-			if (!check()) {
-				settle({ kind: "abort", error: new Error(livenessReason) });
-			}
-		}
 		// FORK(irc): an awaited peer that stops without replying fails the wait (bus.fork.ts).
 		if (options?.awaitTarget) {
 			unsubscribeAwaitTarget = watchAwaitTarget(options.awaitTarget, error => settle({ kind: "abort", error }));
 		}
-
 		return promise;
 	}
 

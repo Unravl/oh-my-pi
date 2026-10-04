@@ -5,6 +5,8 @@ import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import {
 	buildArgumentCompletions,
 	buildDirectoryArgumentCompletions,
+	buildEffortArgumentCompletions,
+	buildEffortInlineHint,
 	buildMcpArgumentCompletions,
 	buildModelSelectorCompletions,
 	buildStaticInlineHint,
@@ -82,12 +84,20 @@ function materializeTuiBuiltinSlashCommand(
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
 	if (cmd.subcommands) {
-		materialized.getArgumentCompletions =
-			cmd.name === "mcp" && runtime
-				? buildMcpArgumentCompletions(cmd.subcommands, runtime)
-				: buildArgumentCompletions(cmd.subcommands);
-		// FORK(council): subcommands plus a static bare-argument hint (`/council <task>`).
-		materialized.getInlineHint = withStaticInlineHint(buildSubcommandInlineHint(cmd.subcommands), cmd.inlineHint);
+		const subcommands = cmd.subcommands;
+		// `/mcp` and `/effort` narrow their declarative lists to live session
+		// state so the dropdown never offers a value the handler would reject.
+		if (runtime && cmd.name === "mcp") {
+			materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
+			materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+		} else if (runtime && cmd.name === "effort") {
+			materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
+			materialized.getInlineHint = buildEffortInlineHint(runtime);
+		} else {
+			materialized.getArgumentCompletions = buildArgumentCompletions(subcommands);
+			// FORK(council): subcommands plus a static bare-argument hint (`/council <task>`).
+			materialized.getInlineHint = withStaticInlineHint(buildSubcommandInlineHint(subcommands), cmd.inlineHint);
+		}
 	} else if (cmd.name === "move") {
 		materialized.getArgumentCompletions = buildDirectoryArgumentCompletions();
 		if (cmd.inlineHint) materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
