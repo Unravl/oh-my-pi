@@ -347,7 +347,10 @@ async function readPersistedAgentMetadata(
 				// FORK(council): transcript-only capability persisted in session_init.
 				if (typeof record.inspectOnly === "boolean") inspectOnly = record.inspectOnly;
 				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
-				const inferred = typeof record.systemPrompt === "string" ? inferBundledAgent(record.systemPrompt) : {};
+				const systemPrompt = Array.isArray(record.systemPrompt)
+					? record.systemPrompt.join("\n\n")
+					: record.systemPrompt;
+				const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
 				history = {
 					...history,
 					...inferred,
