@@ -73,6 +73,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		},
 		icon: command.icon,
 		subcommands: command.subcommands,
+		subcommandOptional: command.subcommandOptional,
 		inlineHint: command.inlineHint,
 		getTuiAutocompleteDescription: command.getTuiAutocompleteDescription,
 	}),
@@ -94,9 +95,13 @@ function materializeTuiBuiltinSlashCommand(
 			materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
 			materialized.getInlineHint = buildEffortInlineHint(runtime);
 		} else {
-			materialized.getArgumentCompletions = buildArgumentCompletions(subcommands);
+			const options = { optional: cmd.subcommandOptional };
+			materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
 			// FORK(council): subcommands plus a static bare-argument hint (`/council <task>`).
-			materialized.getInlineHint = withStaticInlineHint(buildSubcommandInlineHint(subcommands), cmd.inlineHint);
+			materialized.getInlineHint = withStaticInlineHint(
+				buildSubcommandInlineHint(subcommands, options),
+				cmd.inlineHint,
+			);
 		}
 	} else if (cmd.name === "move") {
 		materialized.getArgumentCompletions = buildDirectoryArgumentCompletions();
