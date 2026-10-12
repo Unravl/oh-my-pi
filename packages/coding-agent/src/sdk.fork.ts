@@ -1,7 +1,7 @@
 /**
  * Local-fork extensions of `createAgentSession` (`./sdk`): pinned council models, inspect-only
- * agents, the council ToolSession hooks, the advisor tool ceiling for restricted sessions, and the
- * deferred model resolution reported to subagent task rows (upstream PR #9124).
+ * agents, the council ToolSession hooks, the advisor tool ceiling (no `task`; restricted sessions'
+ * allowlists), and the deferred model resolution reported to subagent task rows (upstream PR #9124).
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
@@ -71,16 +71,19 @@ export function councilToolSessionHooks(
 }
 
 /**
- * A restricted session's allowlist is a hard ceiling on the advisor tool slate: the advisor roster
- * is user configuration (`advisor.tools` may name `write`/`edit`/`bash`), so without the clamp an
- * opt-in advisor would smuggle capabilities past the restriction it runs inside. `advise` is added
- * by the advisor runtime itself and always survives.
+ * Advisor tool slate filter. `task` never passes: spawning is never an advisor's capability, even
+ * when a restricted session's allowlist names it for the session itself. A restricted session's
+ * allowlist is otherwise a hard ceiling: the advisor roster is user configuration (`advisor.tools`
+ * may name `write`/`edit`/`bash`), so without the clamp an opt-in advisor would smuggle
+ * capabilities past the restriction it runs inside. `advise` is added by the advisor runtime
+ * itself and always survives.
  */
 export function advisorToolCeiling(
 	restrictToolNames: boolean,
 	toolNames: string[] | undefined,
 ): (tool: Tool) => boolean {
-	if (!restrictToolNames) return () => true;
+	if (!restrictToolNames) return tool => tool.name !== "task";
 	const ceiling = new Set(toolNames ? normalizeToolNames(toolNames) : []);
+	ceiling.delete("task");
 	return tool => ceiling.has(tool.name);
 }

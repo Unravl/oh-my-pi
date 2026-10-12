@@ -1,5 +1,10 @@
 import { type Component, Container, Text } from "@oh-my-pi/pi-tui";
+import { card, compact, keyed, kv, md, node, row, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
+import { leafKey, type NativeNode, type NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
+import { fileHref } from "@oh-my-pi/pi-tui/tools/native-view";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { replaceTabs, shortenEmbeddedPaths } from "@oh-my-pi/pi-tui/render/render-utils";
 import { councilRoleLabel } from "../../config/model-roles.fork";
@@ -8,12 +13,15 @@ import {
 	type CouncilFindingAdjudication,
 	validatePersistedCouncilReport,
 } from "../../council/schema";
-import type { CouncilManifest } from "../../council/state";
+import { type CouncilManifest, type CouncilRunState, councilStateBadgeLabel } from "../../council/state";
 import { loadCouncilAdjudications } from "../../council/stats";
 import { CouncilStorage, CouncilStorageError, councilArtifactUrl } from "../../council/storage";
 import { hasResolvableTranscript } from "../../internal-urls/registry-helpers";
 import type { CustomMessage } from "../../session/messages";
 import type { ToolSession } from "../../tools";
+import { COUNCIL_NATIVE_ROLE, councilAgentStatus, councilStateTone } from "./council-native";
+import { type CouncilLocalPathResolver, councilLocalPathResolver } from "./council-run-message";
+import { describeCouncilWarning } from "./council-stats";
 
 const MAX_IMMEDIATE_CHARS = 2_400;
 const MAX_DETAIL_CHARS = 8_000;
@@ -75,10 +83,11 @@ export interface CouncilSummaryHydration {
 	resolvableAgentIds?: ReadonlySet<string>;
 }
 
-export type CouncilSummaryManifestLoader = (
+export type CouncilSummaryManifestLoader = ((
 	details: CouncilSummaryDetails | undefined,
 	signal: AbortSignal,
-) => Promise<CouncilSummaryHydration>;
+) => Promise<CouncilSummaryHydration>) &
+	CouncilLocalPathResolver;
 
 type HydrationState =
 	| { kind: "loading" }
@@ -202,6 +211,7 @@ function pointerRows(hydration: CouncilSummaryHydration): string[] {
 		rows.push(`  ${bounded(label, 48)}: ${segments.join(" · ")}`);
 	};
 
+	// Only a legacy run's planner subagent has ids; a main-session planner is this transcript.
 	add("Planner", undefined, hydration.manifest.planner.agentIds);
 	for (const round of hydration.manifest.rounds) {
 		for (const member of round.members) {
@@ -320,7 +330,7 @@ async function probeResolvableTranscripts(manifest: CouncilManifest): Promise<Re
 export function createCouncilSummaryManifestLoader(
 	session: Pick<ToolSession, "localProtocolOptions" | "sessionManager">,
 ): CouncilSummaryManifestLoader {
-	return async (details, signal) => {
+	const loader: CouncilSummaryManifestLoader = async (details, signal) => {
 		if (signal.aborted) throw signal.reason;
 		const runId = typeof details?.runId === "string" && details.runId.length > 0 ? details.runId : undefined;
 		const manifestUrl =
@@ -353,10 +363,281 @@ export function createCouncilSummaryManifestLoader(
 			resolvableAgentIds,
 		};
 	};
+	loader.resolveLocalPath = councilLocalPathResolver(session);
+	return loader;
 }
 
 function defaultRetrySchedule(retry: () => void): void {
 	setTimeout(retry, HYDRATION_RETRY_DELAY_MS).unref?.();
+}
+
+// ─── Native (TSP) projection ────────────────────────────────────────────────
+
+/** Findings a native card lists before the tail becomes a count; the section collapses past {@link MAX_FINDING_ROWS}. */
+const MAX_NATIVE_FINDING_ROWS = 64;
+
+/** Disposition word → span token; an unjudged finding is muted. */
+const DISPOSITION_TOKENS: Record<string, string> = {
+	accepted: "success",
+	"accepted with modification": "accent",
+	rejected: "error",
+	duplicate: "muted",
+	unactionable: "warning",
+};
+
+/** Member/round status → badge tone, through the shared `agent` status buckets. */
+function memberTone(status: string): TspTone {
+	switch (councilAgentStatus(status)) {
+		case "done":
+			return "success";
+		case "failed":
+			return "error";
+		case "aborted":
+			return "warning";
+		case "running":
+			return "accent";
+		default:
+			return "muted";
+	}
+}
+
+/** The run state the card reports: the hydrated manifest's, else the `Council <state>:` lead of the immediate content. */
+function summaryState(content: string, hydration: CouncilSummaryHydration | undefined): CouncilRunState | undefined {
+	if (hydration) return hydration.manifest.state;
+	const lead = /^Council ([a-z-]+):/.exec(content)?.[1] as CouncilRunState | undefined;
+	return lead && councilStateTone(lead) !== undefined ? lead : undefined;
+}
+
+/** `local://` artifact URL as a path span, linked to its file when the loader can resolve it. */
+function artifactSpan(url: string, resolver: CouncilLocalPathResolver): TspSpan {
+	const href = fileHref(resolver.resolveLocalPath?.(url));
+	return span(bounded(url, 200), "path", href ? { href } : undefined);
+}
+
+function describeRounds(manifest: CouncilManifest): NativeNode | undefined {
+	if (manifest.rounds.length === 0) return undefined;
+	const rows: NativeNode[] = manifest.rounds.slice(0, 12).map(round =>
+		row(
+			[
+				keyed(
+					text([span(`Round ${round.round}`, "strong"), span(` ${bounded(round.status, 24)}`, "muted")]),
+					"head",
+				),
+				...round.members.map((member, index) =>
+					node(
+						"badge",
+						{
+							text: `${bounded(councilRoleLabel(member.role), 48)}${member.attempts > 1 ? ` ×${member.attempts}` : ""}`,
+							tone: memberTone(member.status),
+							title: `${member.status}${member.attempts > 1 ? ` after ${member.attempts} attempts` : ""}`,
+						},
+						undefined,
+						`m${index}`,
+					),
+				),
+			],
+			{ gap: "sm", align: "baseline", wrap: true },
+		),
+	);
+	const keyedRows = rows.map((entry, index) => keyed(entry, `r${index}`));
+	if (manifest.rounds.length > 12) {
+		keyedRows.push(keyed(text([span(`… ${manifest.rounds.length - 12} more rounds`, "dim")]), "more"));
+	}
+	return node("section", { head: "Rounds" }, keyedRows, "rounds");
+}
+
+function describeFindings(hydration: CouncilSummaryHydration): NativeNode | undefined {
+	const rows: { id: string; cells: Record<string, TspText> }[] = [];
+	let total = 0;
+	for (const round of hydration.manifest.rounds) {
+		const judged = new Map<string, CouncilFindingAdjudication>();
+		for (const disposition of hydration.adjudications?.get(round.round)?.dispositions ?? []) {
+			judged.set(disposition.id, disposition);
+		}
+		for (const member of round.members) {
+			for (const id of member.findingIds) {
+				total++;
+				if (total > MAX_NATIVE_FINDING_ROWS) continue;
+				const decision = judged.get(id);
+				const summary = hydration.findingSummaries?.get(id);
+				const disposition = decision ? decision.disposition : "not judged";
+				rows.push({
+					id: `f${total}`,
+					cells: {
+						id: [span(bounded(id, 32), "mono")],
+						role: bounded(councilRoleLabel(member.role), 48),
+						impact: summary ? bounded(summary, MAX_FINDING_TITLE_CHARS) : [span("unsummarised finding", "muted")],
+						disposition: [span(disposition, DISPOSITION_TOKENS[disposition] ?? "muted")],
+						reason: decision?.reason ? [span(bounded(decision.reason, MAX_FINDING_REASON_CHARS), "dim")] : "",
+					},
+				});
+			}
+		}
+	}
+	if (total === 0) return undefined;
+	const children = compact<NativeNode>([
+		hydration.adjudicationsUnreadable === true &&
+			keyed(
+				text([span("Dispositions unreadable: findings are listed without Main's decisions.", "warning")], {
+					wrap: "word",
+				}),
+				"unreadable",
+			),
+		node(
+			"table",
+			{
+				cols: [
+					{ id: "id", head: "Finding", priority: 6 },
+					{ id: "role", head: "Role", priority: 7 },
+					{ id: "impact", head: "Impact", truncate: "end", grow: 1, priority: 8 },
+					{ id: "disposition", head: "Disposition", priority: 9 },
+					{ id: "reason", head: "Reason", truncate: "end", grow: 1, priority: 1 },
+				],
+				rows,
+			},
+			undefined,
+			"table",
+		),
+		total > MAX_NATIVE_FINDING_ROWS &&
+			keyed(text([span(`… ${total - MAX_NATIVE_FINDING_ROWS} more`, "dim")]), "more"),
+	]);
+	return node(
+		"section",
+		{ head: `Findings (${total})`, collapsible: true, collapsed: total > MAX_FINDING_ROWS },
+		children,
+		"findings",
+	);
+}
+
+function describeWarnings(manifest: CouncilManifest): NativeNode | undefined {
+	const warnings: string[] = [];
+	if (manifest.degraded) warnings.push("Run completed with degraded results.");
+	if (manifest.failure) warnings.push(`${manifest.failure.phase}: ${manifest.failure.reason}`);
+	warnings.push(...manifest.warnings);
+	for (const round of manifest.rounds) {
+		for (const member of round.members) {
+			if (member.failureReason) warnings.push(`${councilRoleLabel(member.role)}: ${member.failureReason}`);
+		}
+	}
+	if (warnings.length === 0) return undefined;
+	const lines = compact(
+		warnings.slice(0, MAX_WARNING_ROWS).map((warning, index) => describeCouncilWarning(warning, `w${index}`)),
+	);
+	if (warnings.length > MAX_WARNING_ROWS) {
+		lines.push(keyed(text([span(`… ${warnings.length - MAX_WARNING_ROWS} more warnings`, "dim")]), "more"));
+	}
+	return node("col", { gap: "none" }, lines, "warnings");
+}
+
+/**
+ * One row per role: label, a short `report` link, then each live `history://` id or `unavailable`.
+ * Every round member gets a row; the planner and adjudicator only when they ran as subagents (a
+ * main-session role is this transcript). A live id is a click target (`council.open`) when the card
+ * can open the agent hub; `agentKeys` maps its node key back to the id.
+ */
+function describeTranscripts(
+	hydration: CouncilSummaryHydration,
+	resolver: CouncilLocalPathResolver,
+	agentKeys: Map<string, string> | undefined,
+): NativeNode | undefined {
+	const rows: NativeNode[] = [];
+	const add = (label: string, artifactUrl: string | undefined, agentIds: readonly string[] | undefined): void => {
+		const ids = agentIds ?? [];
+		const live = ids.filter(id => hydration.resolvableAgentIds?.has(id) === true);
+		const cells: NativeNode[] = [keyed(text([span(bounded(label, 48), "strong")]), "label")];
+		if (artifactUrl) {
+			const href = fileHref(resolver.resolveLocalPath?.(artifactUrl));
+			cells.push(
+				node(
+					"text",
+					{ spans: [span("report", "link", href ? { href } : undefined)], title: bounded(artifactUrl, 500) },
+					undefined,
+					"report",
+				),
+			);
+		}
+		for (const id of live) {
+			const key = `a${stableKey(id)}`;
+			agentKeys?.set(key, id);
+			cells.push(
+				node(
+					"text",
+					{
+						spans: [span(`history://${bounded(id, 48)}`, agentKeys ? "mono link" : "mono")],
+						actions: agentKeys ? { click: "council.open" } : undefined,
+						title: agentKeys ? "Open this transcript in the agent hub" : undefined,
+					},
+					undefined,
+					key,
+				),
+			);
+		}
+		if (live.length === 0) cells.push(keyed(text([span("unavailable", "dim")]), "unavailable"));
+		rows.push(keyed(row(cells, { gap: "sm", align: "baseline" }), `p${rows.length}`));
+	};
+	if ((hydration.manifest.planner.agentIds ?? []).length > 0) {
+		add("Planner", undefined, hydration.manifest.planner.agentIds);
+	}
+	for (const round of hydration.manifest.rounds) {
+		for (const member of round.members) {
+			add(`${councilRoleLabel(member.role)} r${round.round}`, member.artifact?.url, member.agentIds);
+		}
+	}
+	if ((hydration.manifest.adjudicator.agentIds ?? []).length > 0) {
+		add("Adjudicator", undefined, hydration.manifest.adjudicator.agentIds);
+	}
+	if (rows.length === 0) return undefined;
+	// Every role is listed; a long roster folds the section instead of hiding members behind a count.
+	return node("section", { head: "Transcripts", collapsible: true, collapsed: rows.length > 4 }, rows, "transcripts");
+}
+
+function describeHydrated(
+	hydration: CouncilSummaryHydration,
+	details: CouncilSummaryDetails | undefined,
+	content: string,
+	resolver: CouncilLocalPathResolver,
+	agentKeys: Map<string, string> | undefined,
+): NativeNode[] {
+	const manifest = hydration.manifest;
+	const completed = manifest.state === "completed" || manifest.state === "completed-degraded";
+	const resume = completed ? undefined : /^Resume: (\/council resume \S+)$/m.exec(content)?.[1];
+	const final = [...manifest.planVersions].reverse().find(version => version.kind === "final");
+	const latest = final ? undefined : [...manifest.planVersions].sort((a, b) => a.version - b.version).at(-1);
+	// The published plan: the details' `Final:` value (a `local://` URL, or its wording for an
+	// unpublished run); a legacy card without it derives the URL from the manifest, as ANSI does.
+	const finalUrl = typeof details?.finalUrl === "string" && details.finalUrl.length > 0 ? details.finalUrl : undefined;
+	const plan: TspText | undefined = finalUrl
+		? finalUrl.startsWith("local://")
+			? [artifactSpan(finalUrl, resolver)]
+			: [span(bounded(finalUrl, 120), "dim")]
+		: details?.finalUrl === undefined && manifest.published
+			? [artifactSpan(`local://${manifest.outputPath}`, resolver)]
+			: undefined;
+	const manifestUrl =
+		typeof details?.manifestUrl === "string" && details.manifestUrl.startsWith("local://")
+			? details.manifestUrl
+			: details?.manifestUrl === undefined
+				? councilArtifactUrl(manifest.runId, "manifest.json")
+				: undefined;
+	const facts = kv([
+		// The immediate content's first line, after `Council <state>: `: what the run was asked.
+		["Task", /^Council [a-z-]+: (.*)$/m.exec(content)?.[1]?.trim() || undefined],
+		["State", [span(bounded(councilStateBadgeLabel(manifest.state), 40), councilStateTone(manifest.state))]],
+		["Rounds", String(manifest.rounds.length)],
+		["Outcomes", outcomeCounts(manifest) || "none"],
+		["Plan", plan],
+		["Final artifact", final ? [artifactSpan(final.artifact.url, resolver)] : undefined],
+		[latest ? `Latest ${latest.kind}` : "Latest", latest ? [artifactSpan(latest.artifact.url, resolver)] : undefined],
+		["Manifest", manifestUrl ? [artifactSpan(manifestUrl, resolver)] : undefined],
+		["Resume", resume ? [span(bounded(resume, 120), "mono")] : undefined],
+	]);
+	return compact([
+		facts && keyed(facts, "facts"),
+		describeRounds(manifest),
+		describeFindings(hydration),
+		describeWarnings(manifest),
+		describeTranscripts(hydration, resolver, agentKeys),
+	]);
 }
 
 /** Immediate provider-context card with generation-safe durable manifest hydration. */
@@ -366,6 +647,9 @@ export class CouncilSummaryComponent extends Container implements Component {
 	#state: HydrationState = { kind: "loading" };
 	#disposed = false;
 	#retryUsed = false;
+	readonly #native = new Memo();
+	/** Node key of each clickable `history://` id in the last described tree → its agent id. */
+	readonly #agentKeys = new Map<string, string>();
 
 	constructor(
 		private readonly message: CustomMessage<CouncilSummaryDetails>,
@@ -377,6 +661,8 @@ export class CouncilSummaryComponent extends Container implements Component {
 		 * Tests pass `retry => retry()` to drive the path without a wall clock.
 		 */
 		private readonly scheduleRetry: (retry: () => void) => void = defaultRetrySchedule,
+		/** Opens a member's transcript (the agent hub on that agent); absent → transcript ids stay text. */
+		private readonly openTranscript?: (agentId: string) => void,
 	) {
 		super();
 		this.#rebuild();
@@ -453,5 +739,60 @@ export class CouncilSummaryComponent extends Container implements Component {
 		const detail = new Text(theme.fg("muted", rich), 1, 0);
 		detail.setIgnoreTight(true);
 		this.addChild(detail);
+	}
+
+	/**
+	 * Natively the card is the run's summary: the immediate content until the manifest hydrates,
+	 * then state facts, per-round member badges, the findings table, warnings and transcript
+	 * pointers. Rebuilt only when the hydration state changes; the message itself is immutable.
+	 */
+	override describe(): NativeNode {
+		return this.#native.get([this.#state], () => this.#describeCard());
+	}
+
+	handleNativeEvent(event: NativeUiEvent): void {
+		if (event.type !== "action" || event.act !== "council.open" || !this.openTranscript) return;
+		const agentId = this.#agentKeys.get(leafKey(event.key));
+		if (agentId) this.openTranscript(agentId);
+	}
+
+	#describeCard(): NativeNode {
+		const state = this.#state;
+		const content = displayContent(this.message);
+		const hydration = state.kind === "ready" ? state.hydration : undefined;
+		const runState = summaryState(content, hydration);
+		const head: TspText = compact([
+			span("Council summary", "strong accent"),
+			runState && span(` ${bounded(councilStateBadgeLabel(runState), 40)}`, councilStateTone(runState)),
+		]);
+		this.#agentKeys.clear();
+		let body: NativeNode[];
+		if (state.kind === "ready") {
+			body = describeHydrated(
+				state.hydration,
+				this.message.details,
+				content,
+				this.loader,
+				this.openTranscript ? this.#agentKeys : undefined,
+			);
+		} else {
+			// Plain lines, kept as lines: each is its own fact (`Final:`, `Manifest:`, `Resume:`).
+			body = [keyed(md(content.split("\n").join("  \n")), "content")];
+			body.push(
+				state.kind === "loading"
+					? node("spinner", { label: [span("Loading durable council details…", "muted")] }, undefined, "loading")
+					: keyed(text([span(state.message, "warning")], { wrap: "word" }), "error"),
+			);
+		}
+		return card(
+			{
+				role: `${COUNCIL_NATIVE_ROLE}.summary`,
+				head,
+				tone: runState ? councilStateTone(runState) : undefined,
+				collapsible: true,
+				collapsed: false,
+			},
+			body,
+		);
 	}
 }

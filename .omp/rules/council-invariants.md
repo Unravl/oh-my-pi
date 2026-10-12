@@ -1,5 +1,5 @@
 ---
-description: Council invariants (round membership, advisors, origin) for packages/coding-agent/src/council/
+description: Council invariants (round membership, advisors, subagents, planner, origin) for packages/coding-agent/src/council/
 alwaysApply: true
 ---
 ## Council
@@ -21,8 +21,21 @@ Invariants that are easy to get wrong and expensive when you do. `packages/codin
 
 The `advisor` model role is a **single shared model**, so attaching it to several council children correlates outputs whose only value is being independent.
 
-- An **agent-convened** run (`origin: "agent"` — the `convene` tool) attaches **no advisor to any child**: not the planner, not a reviewer, not the adjudicator. An agent asking the council is buying the assigned models' own judgment; a common advisor manufactures the agreement it would then report as consensus.
-- The operator's `council.advisor.*` toggles keep applying in full to `/council`. Do not "helpfully" extend the suppression to it.
+- An **agent-convened** run (`origin: "agent"` — the `convene` tool) attaches **no advisor to any child**: not a reviewer, not the adjudicator. An agent asking the council is buying the assigned models' own judgment; a common advisor manufactures the agreement it would then report as consensus.
+- The operator's `council.advisor.*` toggles (`reviewers`, `adjudicator`) keep applying in full to `/council`. Do not "helpfully" extend the suppression to it.
+- There is no planner child to attach an advisor to, and no planner toggle: the planner is Main, which follows the session's own `advisor.enabled`, like a Main-mode adjudicator.
+
+### Council subagents
+
+Council children may spawn only `council-scout` (`requestPolicy` in `council/preflight.ts`). A council subagent MUST run on the **spawning member's own model** — never a shared role model (`@smol`, `advisor`, …). `council-scout` therefore declares no `model:`; adding one funnels every reviewer's evidence through one model, the same correlation the advisor rule forbids. Advisors attached to a child MUST never receive `task`. Subagent spend (`SingleResult.subagentUsage`) is folded into the spawning role's bucket by `councilChildUsage`, the single authority for a child's charge.
+
+### Planner
+
+The planner is **always Main** — never a subagent, never a model role. `planner` survives only as a reserved roster id.
+
+- `origin: "agent"` requires a supplied `draft`: `start()` refuses without one (`COUNCIL_DRAFT_INVALID`), the draft is persisted before kickoff, and a resumed agent-origin run with no draft fails `COUNCIL_PLAN_MISSING` rather than planning in Main.
+- `origin: "command"` with no persisted draft plans in-session: a hidden `council-planning` assignment, a handler on the `xd://council` slot, and a raw-Markdown submission.
+- Planning turns **never** set the owned-turn flag (`mainTurnOwned`). The user steers and Esc-interrupts Main freely while it plans; cancel aborts only a planning turn the coordinator started, never one the user started. Owned turns are for Main-mode adjudication alone.
 
 ### Origin
 

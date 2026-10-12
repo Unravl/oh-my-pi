@@ -41,7 +41,8 @@ function aliasPrefixLength(value: string): number | undefined {
 	return MODEL_ROLE_ALIAS_PREFIXES.find(prefix => value.startsWith(prefix))?.length;
 }
 
-function splitAlias(value: string) {
+/** Split a `:<level>` suffix off a role-alias selector (`@role:high`, `*:xhigh`, `pi/role:low`). */
+export function splitRoleAliasThinkingSuffix(value: string) {
 	return splitThinkingSuffix(
 		value,
 		aliasPrefixLength(value) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
@@ -67,7 +68,7 @@ function resolveExplicitPattern(
 ): string[] | undefined {
 	const normalized = value.trim();
 	if (!normalized) return undefined;
-	const { base, level } = splitAlias(normalized);
+	const { base, level } = splitRoleAliasThinkingSuffix(normalized);
 	const role = aliasRole(base, lookup);
 	if (!role) return aliasPrefixLength(normalized) === undefined ? [normalized] : undefined;
 	// A cycle back onto a role on this chain resolves to nothing (no built-in chain to fall back to).
@@ -91,7 +92,7 @@ function resolveExplicitPattern(
 						return Array.isArray(patterns) ? patterns.join(",") : patterns;
 					},
 				}).filter(pattern => {
-					const patternRole = aliasRole(splitAlias(pattern).base, lookup);
+					const patternRole = aliasRole(splitRoleAliasThinkingSuffix(pattern).base, lookup);
 					return !patternRole || !visited.has(patternRole);
 				});
 	const sourcePatterns = configured ? normalizeModelPatternList(configured) : (fallbackPatterns ?? []);

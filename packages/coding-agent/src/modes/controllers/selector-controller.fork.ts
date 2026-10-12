@@ -7,7 +7,6 @@ import type { ModelHubCouncilCallbacks } from "@oh-my-pi/pi-tui/overlays/model-h
 import { cfgModelTags } from "../../config/model-settings";
 import {
 	cfgCouncilAdvisorAdjudicator,
-	cfgCouncilAdvisorPlanner,
 	cfgCouncilAdvisorReviewers,
 	cfgCouncilMembers,
 	cfgCouncilRounds,
@@ -15,7 +14,15 @@ import {
 import { createCouncilCard } from "../components/council-cards";
 import { createCouncilRunStatsLoader } from "../components/council-run-message";
 import { createCouncilSummaryManifestLoader } from "../components/council-summary";
+import { createPlanReviewFindingsCard, PLAN_REVIEW_FINDINGS_MESSAGE_TYPE } from "../../plan-review/card";
 import type { InteractiveModeContext } from "../types";
+
+declare module "../types" {
+	interface AgentHubOpenOptions {
+		/** Open this agent's transcript viewer over the hub once it shows (inspect-only children read-only). */
+		openAgentId?: string;
+	}
+}
 
 /** Model-hub persistence callbacks for the Council roster, rounds, advisors, and role display names. */
 export function councilModelHubCallbacks(ctx: InteractiveModeContext): ModelHubCouncilCallbacks {
@@ -42,12 +49,7 @@ export function councilModelHubCallbacks(ctx: InteractiveModeContext): ModelHubC
 		},
 		onCouncilAdvisorChange: (scope, enabled) => {
 			try {
-				const setting =
-					scope === "planner"
-						? cfgCouncilAdvisorPlanner
-						: scope === "reviewers"
-							? cfgCouncilAdvisorReviewers
-							: cfgCouncilAdvisorAdjudicator;
+				const setting = scope === "reviewers" ? cfgCouncilAdvisorReviewers : cfgCouncilAdvisorAdjudicator;
 				setting.set(ctx.settings, enabled);
 				ctx.showStatus(`Council ${scope} advisor: ${enabled ? "on" : "off"}`);
 			} catch (error) {
@@ -85,17 +87,23 @@ export function councilModelHubCallbacks(ctx: InteractiveModeContext): ModelHubC
 	};
 }
 
-/** Council summary / run-event cards for transcripts rebuilt by the agent hub (none for collab guests). */
+/**
+ * Council summary / run-event cards and Plan Reviewer findings cards for transcripts rebuilt by the
+ * agent hub (none for collab guests).
+ */
 export function councilCustomComponentFactory(ctx: InteractiveModeContext): CustomComponentFactory {
-	return message =>
-		ctx.collabGuest
-			? undefined
-			: createCouncilCard(
-					message,
-					{
-						summaryLoader: createCouncilSummaryManifestLoader(ctx.session),
-						statsLoader: createCouncilRunStatsLoader(ctx.session),
-					},
-					() => ctx.ui.requestRender(),
-				);
+	return message => {
+		if (ctx.collabGuest) return undefined;
+		if (message.role === "custom" && message.customType === PLAN_REVIEW_FINDINGS_MESSAGE_TYPE) {
+			return createPlanReviewFindingsCard(message);
+		}
+		return createCouncilCard(
+			message,
+			{
+				summaryLoader: createCouncilSummaryManifestLoader(ctx.session),
+				statsLoader: createCouncilRunStatsLoader(ctx.session),
+			},
+			() => ctx.ui.requestRender(),
+		);
+	};
 }

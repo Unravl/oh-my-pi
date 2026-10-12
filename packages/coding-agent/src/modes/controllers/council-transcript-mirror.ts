@@ -48,7 +48,7 @@ export interface CouncilTranscriptMirrorContext extends AssistantMessageHost {
 
 interface MirrorPhase {
 	child: CouncilSoloChild;
-	/** Compact display name: `Planner`, `Adjudicator`, else the reviewer's stable label. */
+	/** Compact display name: `Adjudicator`, else the reviewer's stable label. */
 	label: string;
 	model: string;
 	headerShown: boolean;
@@ -67,10 +67,11 @@ interface MirrorPhase {
  * tool call through {@link ToolExecutionComponent} with its real renderer, updated in place
  * when the result lands. Only the one header card names the child, so no row pays for a label.
  *
- * Scope is deliberately narrow. Only a child that is alone in its phase is mirrored — the planner
- * always, a review round only when exactly one roster member is enabled — because interleaving
- * several concurrent reviewers into one linear transcript is unreadable; parallel rounds stay in the
- * HUD. Filtering is by the coordinator's pre-allocated agent id, which is the only identity available
+ * Scope is deliberately narrow. Only a child that is alone in its phase is mirrored — a delegated
+ * adjudicator always, a review round only when exactly one roster member is enabled — because
+ * interleaving several concurrent reviewers into one linear transcript is unreadable; parallel rounds
+ * stay in the HUD. The planner is Main itself, whose turns are already the transcript. Filtering is
+ * by the coordinator's pre-allocated agent id, which is the only identity available
  * before the child's first progress tick, and which by construction excludes concurrent reviewers,
  * unrelated task/eval subagents sharing the bus, and Main (whose turn never traverses this channel).
  *
@@ -157,9 +158,6 @@ export class CouncilTranscriptMirror {
 
 	/** Compact display name and resolved model: the round record's, else the pinned roster entry's. */
 	#describe(snapshot: CouncilCoordinatorSnapshot, child: CouncilSoloChild): { label: string; model: string } {
-		if (child.kind === "planner") {
-			return { label: "Planner", model: snapshot.manifest.planner.resolvedModel };
-		}
 		// A delegated adjudicator is reserved under out-of-band coordinates that match no round record,
 		// so the roster lookup below would resolve it to "unknown model" on a `review round 0` card.
 		if (child.kind === "adjudicator") {
@@ -307,11 +305,9 @@ export class CouncilTranscriptMirror {
 					label: phase.label,
 					model: phase.model,
 					phase:
-						phase.child.kind === "planner"
-							? "planning"
-							: phase.child.kind === "adjudicator"
-								? `adjudicating round ${phase.child.round}`
-								: `review round ${phase.child.round}`,
+						phase.child.kind === "adjudicator"
+							? `adjudicating round ${phase.child.round}`
+							: `review round ${phase.child.round}`,
 					agentId: phase.child.agentId,
 				}),
 			);

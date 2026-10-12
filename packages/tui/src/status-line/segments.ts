@@ -14,6 +14,7 @@ import { type SymbolKey, type Theme, type ThemeColor, theme } from "../theme";
 import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { fileHyperlink } from "../render/hyperlink";
 import { ADVISOR_MARKER } from "../render/render-utils.fork";
+import { withLoadoutTag } from "./loadout-tag.fork";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../theme/session-color";
 import { summarizeLoopCondition } from "./loop";
 import { formatMetric } from "../components/metric";
@@ -1318,6 +1319,7 @@ export const SEGMENTS: Record<StatusLineSegmentId, StatusLineSegment> = {
 	stream: streamSegment,
 	vim: vimSegment,
 };
+SEGMENTS.path = withLoadoutTag(SEGMENTS.path); // FORK(loadout): active loadout tag before the working directory
 
 export function renderSegment(id: StatusLineSegmentId, ctx: SegmentContext): RenderedSegment {
 	const segment = SEGMENTS[id];

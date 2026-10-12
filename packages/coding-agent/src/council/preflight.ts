@@ -18,7 +18,6 @@ import type { ToolSession } from "../tools";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	COUNCIL_ADJUDICATOR_ROLE,
-	COUNCIL_PLANNER_ROLE,
 	type CouncilConfig,
 	type CouncilMember,
 	councilMemberRounds,
@@ -31,9 +30,10 @@ import * as publication from "./publication";
 import {
 	COUNCIL_ADJUDICATION_SCHEMA,
 	COUNCIL_CONSULT_SCHEMA,
-	COUNCIL_PLANNER_SCHEMA,
 	COUNCIL_REPORT_SCHEMA,
 	COUNCIL_TASK_CHAR_LIMIT,
+	type CouncilPlannerOutput,
+	validateCouncilPlannerOutput,
 } from "./schema";
 import {
 	type CouncilInstructionSnapshot,
@@ -50,10 +50,10 @@ export const COUNCIL_AGENT_TOOLS = ["read", "grep", "glob", "lsp", "ast_grep"] a
 export type CouncilDispatchErrorCode =
 	| "COUNCIL_CONFIG_INVALID"
 	| "COUNCIL_TASK_INVALID"
+	| "COUNCIL_DRAFT_INVALID"
 	| "COUNCIL_NO_ENABLED_MEMBERS"
 	| "COUNCIL_ROUND_UNSTAFFED"
 	| "COUNCIL_MEMBER_MODEL_INVALID"
-	| "COUNCIL_PLANNER_MODEL_INVALID"
 	| "COUNCIL_ADJUDICATOR_MODEL_INVALID"
 	| "COUNCIL_MAIN_MODEL_INVALID"
 	| "COUNCIL_WRITE_TOOL_REQUIRED"
@@ -105,16 +105,6 @@ export interface CouncilResolvedMember extends CouncilMember {
 	advisor: boolean;
 }
 
-export interface CouncilResolvedPlanner {
-	/** `planner` when the lead role is assigned, `slow` when it falls back. */
-	role: string;
-	requestedSelector: string;
-	resolvedSelector: string;
-	model: Model<Api>;
-	effort: ConfiguredThinkingLevel | undefined;
-	advisor: boolean;
-}
-
 /**
  * Who judges the findings. `main` is the live session driving `xd://council` — the historical
  * behaviour, and still the default for anyone who has not assigned `modelRoles.adjudicator`.
@@ -159,7 +149,12 @@ export interface CouncilDispatchPlan {
 	members: CouncilResolvedMember[];
 	/** Enabled members parked above the configured round count: configured, never dispatched. */
 	inert: CouncilMember[];
-	planner: CouncilResolvedPlanner;
+	/**
+	 * The live Main session, validated at dispatch: every run's planner. A command-origin run plans
+	 * in-session through `xd://council`; an agent-origin run's caller supplied its draft, and Main's
+	 * model is the identity recorded for it.
+	 */
+	planner: CouncilMainDispatchSnapshot;
 	adjudicator: CouncilResolvedAdjudicator;
 	/**
 	 * `provider/id` an attached advisor will run on, resolved from the `advisor` model role. Absent
@@ -169,6 +164,8 @@ export interface CouncilDispatchPlan {
 	 */
 	advisorModel?: string;
 	instructions: CouncilInstructionSnapshot;
+	/** The caller's validated draft (agent origin); absent when Main plans in-session. */
+	draft?: CouncilPlannerOutput;
 	/** Everything worth telling the operator: degrading collisions plus advisory notes. */
 	warnings: string[];
 	/**
@@ -176,7 +173,6 @@ export interface CouncilDispatchPlan {
 	 * configuration and an unattachable advisor are reported without degrading the run.
 	 */
 	degraded: boolean;
-	plannerRequest: StructuredSubagentRequest & { agent: "council-planner" };
 	memberRequests: CouncilMemberRequestPolicy[];
 	/** Delegated adjudication only; absent in `main` mode. */
 	adjudicatorRequest?: StructuredSubagentRequest & { agent: "council-adjudicator" };
@@ -188,9 +184,6 @@ function dispatchError(code: CouncilDispatchErrorCode, message: string, cause?: 
 
 /** Remedy for a roster slot that resolves to zero or several models: the assignment lives in the roster UI. */
 const COUNCIL_ROSTER_REMEDY = "Assign models with /council config (Model Hub -> Roles & Council).";
-/** The planner lead is assigned through `modelRoles.planner`, beside the roster in the same UI. */
-const COUNCIL_PLANNER_REMEDY =
-	"Assign the Council Planner row with /council config (Model Hub -> Roles & Council); it falls back to the `slow` model role when unassigned.";
 /** The adjudicator lead is optional: unassigned means the live Main session judges, as before. */
 const COUNCIL_ADJUDICATOR_REMEDY =
 	"Assign the Council Adjudicator row with /council config (Model Hub -> Roles & Council), or clear it to let your main session adjudicate.";
@@ -302,7 +295,7 @@ export interface CouncilDispatchWarningInputs {
 	/** Enabled-but-parked members, reported so a pinned round nobody configured is not silent. */
 	inert: readonly CouncilMember[];
 	rounds: number;
-	/** Resolved planner model identity. Sharing a reviewer's model degrades the run. */
+	/** Main's model identity, the run's planner. Sharing a reviewer's model degrades the run. */
 	plannerModel?: string;
 	/** Resolved delegated-adjudicator model identity. Sharing a reviewer's model degrades the run. */
 	adjudicatorModel?: string;
@@ -402,7 +395,7 @@ export function councilDispatchWarnings(inputs: CouncilDispatchWarningInputs): C
 				: `Council ${role} resolves to the same model ${identity} as ${labels.join(", ")}.`,
 		);
 	};
-	crossRole(inputs.plannerModel, councilRoleLabel(COUNCIL_PLANNER_ROLE));
+	crossRole(inputs.plannerModel, "Planner (Main)");
 	crossRole(inputs.adjudicatorModel, councilRoleLabel(COUNCIL_ADJUDICATOR_ROLE));
 	const advisory = inputs.inert.map(
 		member =>
@@ -419,8 +412,15 @@ export function councilDispatchWarnings(inputs: CouncilDispatchWarningInputs): C
 	return { degrading, advisory };
 }
 
-/** Revalidate the live Main surface immediately before an adjudication turn. */
-export async function preflightCouncilMainDispatch(host: CouncilPreflightHost): Promise<CouncilMainDispatchSnapshot> {
+/**
+ * Validate the live Main surface: model, tool support, credentials, and — unless the caller opts
+ * out — the `write` tool Main submits to `xd://council` with. Used at dispatch for the planner and a
+ * Main-mode adjudicator, and again immediately before each adjudication turn.
+ */
+export async function preflightCouncilMainDispatch(
+	host: CouncilPreflightHost,
+	options: { requireWrite?: boolean } = {},
+): Promise<CouncilMainDispatchSnapshot> {
 	const mainModel = host.session.model;
 	if (!mainModel) {
 		throw dispatchError(
@@ -450,7 +450,7 @@ export async function preflightCouncilMainDispatch(host: CouncilPreflightHost): 
 			`Council Main model ${mainModel.provider}/${mainModel.id} has no usable credentials. ${COUNCIL_CREDENTIAL_REMEDY}`,
 		);
 	}
-	if (!host.session.getActiveToolNames().includes("write")) {
+	if (options.requireWrite !== false && !host.session.getActiveToolNames().includes("write")) {
 		throw dispatchError(
 			"COUNCIL_WRITE_TOOL_REQUIRED",
 			"Council dispatch requires Main's write tool for xd://council, but write is not in the active tool set. Run /tools to inspect it and restore write before starting a council.",
@@ -464,8 +464,11 @@ export async function preflightCouncilMainDispatch(host: CouncilPreflightHost): 
 	};
 }
 
-/** Every bundled council child, sharing one read-only policy so no surface can widen just one of them. */
-export type CouncilChildAgent = "council-planner" | "council-member" | "council-adjudicator" | "council-consultant";
+/**
+ * Every bundled council child, sharing one read-only policy so no surface can widen just one of them.
+ * Each child may spawn only `council-scout`, which runs on the child's own model.
+ */
+export type CouncilChildAgent = "council-member" | "council-adjudicator" | "council-consultant";
 
 function requestPolicy<TAgent extends CouncilChildAgent>(
 	host: CouncilPreflightHost,
@@ -485,6 +488,7 @@ function requestPolicy<TAgent extends CouncilChildAgent>(
 		agent,
 		model: selector,
 		tools: COUNCIL_AGENT_TOOLS,
+		spawns: ["council-scout"],
 		restrictToolNames: true,
 		advisor,
 		inheritContextFiles: true,
@@ -514,11 +518,16 @@ export interface CouncilPreflightOptions {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Who is convening. `command` keeps the historical behaviour, including Main-mode adjudication
-	 * when `modelRoles.adjudicator` is unassigned. `agent` forces a delegated adjudicator and the
-	 * `brief` publication stem. Defaults to `command`.
+	 * Who is convening. `command` has Main plan in-session and adjudicate in Main mode when
+	 * `modelRoles.adjudicator` is unassigned. `agent` supplies its own {@link draft}, forces a
+	 * delegated adjudicator, and publishes under the `brief` stem. Defaults to `command`.
 	 */
 	origin?: CouncilRunOrigin;
+	/**
+	 * The caller's complete Markdown draft. Validated right after the task bounds against the exact
+	 * plan grammar, so a malformed draft refuses before any other stage runs.
+	 */
+	draft?: string;
 }
 
 /** Cooperative cancellation probe threaded through every awaited preflight stage. */
@@ -830,13 +839,15 @@ export async function preflightCouncilConsult(
  * word-aligned slugger the roster preview uses, so the kickoff line is guaranteed to precede every
  * council request and `CouncilDispatchError.spending = false` is literally true.
  *
- * Refusals are deterministic and ordered cheapest-first: task bounds; strict config (shape, role
- * grammar, reserved and duplicate ids, configured multi-selectors, rounds, active cap); enabled-round
- * staffing; one aggregate missing-assignment refusal; sequential per-reviewer availability,
- * tool-support, and credential checks in roster order; the planner lead; the adjudicator lead;
- * repository root and instruction capture; subagent policy; and finally publication allocation. New
- * refusals belong above the publication block, whose probe can still fail on an I/O fault or a root
- * swapped between canonicalization and allocation; that residue is inherent.
+ * Refusals are deterministic and ordered cheapest-first: task bounds; the caller's draft grammar;
+ * strict config (shape, role grammar, reserved and duplicate ids, configured multi-selectors,
+ * rounds, active cap); enabled-round staffing; one aggregate missing-assignment refusal; sequential
+ * per-reviewer availability, tool-support, and credential checks in roster order; Main (the
+ * planner: model, tool support, credentials, and — at command origin — the `write` tool); the
+ * adjudicator lead; repository root and instruction capture; subagent policy; and finally
+ * publication allocation. New refusals belong above the publication block, whose probe can still
+ * fail on an I/O fault or a root swapped between canonicalization and allocation; that residue is
+ * inherent.
  */
 export async function preflightCouncilDispatch(
 	host: CouncilPreflightHost,
@@ -857,41 +868,41 @@ export async function preflightCouncilDispatch(
 			`Council task exceeds the ${COUNCIL_TASK_CHAR_LIMIT}-character preflight limit.`,
 		);
 	}
+	let draft: CouncilPlannerOutput | undefined;
+	if (options.draft !== undefined) {
+		try {
+			draft = validateCouncilPlannerOutput({
+				plan: options.draft.trim(),
+				assumptions: [],
+				blockers: [],
+				evidenceVersion: "1.0.0",
+			});
+		} catch (error) {
+			throw dispatchError(
+				"COUNCIL_DRAFT_INVALID",
+				`Council draft is invalid: ${error instanceof Error ? error.message : String(error)}`,
+				error,
+			);
+		}
+	}
 	// Advisors are a command-origin knob only. An agent-convened run is the same shape as a consult:
 	// N independent reads that reconcile into one artifact, and the `advisor` role is a single shared
 	// model whose watch would correlate exactly the answers that are supposed to stand apart. So an
-	// `agent` origin forces every advisor off — roster flags and both leads alike — regardless of
-	// `council.advisor.*`; only a `command` origin honors the toggles.
+	// `agent` origin forces every advisor off — roster flags and the adjudicator alike — regardless
+	// of `council.advisor.*`; only a `command` origin honors the toggles.
 	const advisorsAllowed = origin !== "agent";
 	const { config, members, inert, sessionId } = await resolveCouncilRoster(host, checkpoint, {
 		advisors: advisorsAllowed,
 	});
 
-	// An assigned `planner` role pins that model; unassigned keeps the historical `@slow` fallback,
-	// which is the one council selector allowed to go through a role alias. Either way the operator
-	// sees `Planner`: which alias carried it is already visible in the selector the message quotes.
-	const plannerResolution = resolveCouncilMemberSelector(host.settings, COUNCIL_PLANNER_ROLE);
-	if (plannerResolution.kind === "invalid") {
-		throw dispatchError(
-			"COUNCIL_PLANNER_MODEL_INVALID",
-			`Council ${councilRoleLabel(COUNCIL_PLANNER_ROLE)} must configure exactly one model selector. ${COUNCIL_PLANNER_REMEDY}`,
-		);
-	}
+	// Main is every run's planner. At command origin it plans in-session and submits through
+	// `xd://council`, so its `write` tool is required; at agent origin the caller already drafted,
+	// so only the model and its credentials must hold. One snapshot serves both the planner and a
+	// Main-mode adjudicator.
 	checkpoint();
-	const planner: CouncilResolvedPlanner = {
-		role: plannerResolution.kind === "resolved" ? COUNCIL_PLANNER_ROLE : "slow",
-		...(await resolvePinnedRole(host, {
-			label: councilRoleLabel(COUNCIL_PLANNER_ROLE),
-			requestedSelector: plannerResolution.kind === "resolved" ? plannerResolution.selector : "@slow",
-			code: "COUNCIL_PLANNER_MODEL_INVALID",
-			remedy: COUNCIL_PLANNER_REMEDY,
-			sessionId,
-		})),
-		advisor: advisorsAllowed && config.advisor.planner,
-	};
+	const planner = await preflightCouncilMainDispatch(host, { requireWrite: origin !== "agent" });
 
-	// Unassigned adjudicator ⇒ the live Main session judges, exactly as before. Only that mode
-	// depends on Main's model, credentials, and `write` tool, so only that mode revalidates them.
+	// Unassigned adjudicator ⇒ the live Main session judges, reusing the Main snapshot above.
 	const adjudicatorResolution = resolveCouncilMemberSelector(host.settings, COUNCIL_ADJUDICATOR_ROLE);
 	if (adjudicatorResolution.kind === "invalid") {
 		throw dispatchError(
@@ -917,22 +928,21 @@ export async function preflightCouncilDispatch(
 	} else if (origin === "agent") {
 		// Main mode is structurally unreachable here: the `convene` tool call is what holds the turn
 		// Main would have to finish before it could adjudicate, so waiting for it would deadlock.
-		// Delegation therefore falls back to the planner's already-resolved lead — the same
-		// substitution shape as the planner's own `@slow` fallback, and never a model this run has not
-		// already resolved and credential-checked.
+		// Delegation therefore falls back to Main's already-validated model — never a model this run
+		// has not already resolved and credential-checked.
 		adjudicator = {
 			mode: "delegated",
-			requestedSelector: planner.requestedSelector,
-			resolvedSelector: planner.resolvedSelector,
+			requestedSelector: planner.selector,
+			resolvedSelector: planner.selector,
 			model: planner.model,
 			effort: planner.effort,
 			advisor: advisorsAllowed && config.advisor.adjudicator,
 		};
 		adjudicatorWarnings.push(
-			`No model is assigned to the \`${COUNCIL_ADJUDICATOR_ROLE}\` role, and an agent-convened run cannot adjudicate in your main session; ${modelIdentity(planner.model)} adjudicates as well as plans. Assign the Council Adjudicator row to separate them.`,
+			`No model is assigned to the \`${COUNCIL_ADJUDICATOR_ROLE}\` role, and an agent-convened run cannot adjudicate in your main session; Main's model ${modelIdentity(planner.model)} adjudicates the plan the agent drafted. Assign the Council Adjudicator row to separate them.`,
 		);
 	} else {
-		adjudicator = { mode: "main", ...(await preflightCouncilMainDispatch(host)) };
+		adjudicator = { mode: "main", ...planner };
 	}
 
 	// The advisor a toggle would attach. Resolved once so the pre-spend line can name it, then
@@ -940,10 +950,7 @@ export async function preflightCouncilDispatch(
 	// tool-incapable model, or missing credentials all degrade into an "advisor will not attach"
 	// warning — an advisory downgrade, never a dispatch refusal.
 	const advisorRequested =
-		advisorsAllowed &&
-		(config.advisor.planner ||
-			config.advisor.reviewers ||
-			(adjudicator.mode === "delegated" && config.advisor.adjudicator));
+		advisorsAllowed && (config.advisor.reviewers || (adjudicator.mode === "delegated" && config.advisor.adjudicator));
 	let advisorModel: string | undefined;
 	const advisorWarnings: string[] = [];
 	if (advisorRequested) {
@@ -983,27 +990,6 @@ export async function preflightCouncilDispatch(
 	}
 
 	const { cwd, repoRoot, instructionSnapshot } = await resolveCouncilRepositoryContext(host, checkpoint);
-
-	const plannerRequest = requestPolicy(
-		host,
-		task,
-		repoRoot,
-		"council-planner",
-		planner.resolvedSelector,
-		COUNCIL_PLANNER_SCHEMA,
-		instructionSnapshot,
-		planner.advisor,
-	);
-	checkpoint();
-	try {
-		await subagents.resolveEffectiveSubagentPolicy(plannerRequest);
-	} catch (error) {
-		throw dispatchError(
-			"COUNCIL_SUBAGENT_POLICY_INVALID",
-			error instanceof Error ? error.message : String(error),
-			error,
-		);
-	}
 
 	const memberRequests: CouncilMemberRequestPolicy[] = [];
 	for (const member of members) {
@@ -1111,6 +1097,7 @@ export async function preflightCouncilDispatch(
 		adjudicator,
 		...(advisorModel === undefined ? {} : { advisorModel }),
 		instructions: instructionSnapshot,
+		...(draft === undefined ? {} : { draft }),
 		warnings: [
 			...dispatchWarnings.degrading,
 			...dispatchWarnings.advisory,
@@ -1118,7 +1105,6 @@ export async function preflightCouncilDispatch(
 			...advisorWarnings,
 		],
 		degraded: dispatchWarnings.degrading.length > 0,
-		plannerRequest,
 		memberRequests,
 		...(adjudicatorRequest ? { adjudicatorRequest } : {}),
 	};

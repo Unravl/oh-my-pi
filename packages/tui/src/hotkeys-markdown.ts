@@ -9,6 +9,8 @@ import type { NativeNode, NativeUiEvent } from "./native/node";
 import { actionBar, actionButton } from "./native/overlay";
 import { getMarkdownTheme } from "./theme/theme";
 import type { Component } from "./tui";
+// FORK(council)
+import { councilHotkeyGroups } from "./hotkeys-markdown.fork";
 
 /** Effective keybinding operations used to render the hotkey reference. */
 export interface HotkeysMarkdownBindings {
@@ -175,6 +177,7 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 			],
 		},
 	];
+	groups.push(...councilHotkeyGroups(bindings)); // FORK(council)
 	return groups;
 }
 

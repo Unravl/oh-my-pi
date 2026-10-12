@@ -6,20 +6,34 @@
 import { Markdown, Spacer, Text, type TUI } from "@oh-my-pi/pi-tui";
 import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
 import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { buildHotkeysMarkdown } from "@oh-my-pi/pi-tui/hotkeys-markdown";
+import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { withCouncilHotkeys } from "@oh-my-pi/pi-tui/hotkeys-markdown.fork";
+import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { getMarkdownTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { Settings } from "../config/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { CouncilPaneComponent } from "./components/council-pane";
 import type { InteractiveModeContext } from "./types";
 
+/** Where the pane's native controls land; read lazily, the controller is built after the pane. */
+type CouncilPaneHost = Pick<InteractiveModeContext, "councilController" | "showAgentHub">;
+
 /** Build the Council pane mounted between the transcript and the pending-messages band. */
-export function createCouncilPane(ui: TUI, getEditorMaxHeight: () => number): CouncilPaneComponent {
+export function createCouncilPane(
+	ui: TUI,
+	getEditorMaxHeight: () => number,
+	host: CouncilPaneHost,
+): CouncilPaneComponent {
 	return new CouncilPaneComponent({
 		tui: ui,
 		getTerminalRows: () => ui.terminal.rows,
 		getEditorMaxHeight,
+		onCancel: () => host.councilController?.cancelCouncilRun(),
+		onOpenAgent: agentId => {
+			// A `/council demo` child has no transcript; the controller says so instead of opening an empty hub.
+			if (host.councilController?.openDemoAgent(agentId)) return;
+			host.showAgentHub({ openAgentId: agentId });
+		},
 	});
 }
 
@@ -55,10 +69,22 @@ export async function enterCouncilPlanMode(
 }
 
 /**
- * `/hotkeys` while a Council run is live: the upstream reference plus the council-pane chords row
- * (same panel `CommandController.handleHotkeysCommand` presents).
+ * `/hotkeys` while a Council run is live: the upstream reference plus the council-pane chords
+ * (same panel `CommandController.handleHotkeysCommand` presents). A native terminal gets the same
+ * keycap sheet, with a `Council` group.
  */
 export function showCouncilHotkeys(ctx: InteractiveModeContext): void {
+	if (isNativeRendering()) {
+		const sheet = new HotkeysSheetComponent({ keybindings: ctx.keybindings, council: true }, () => {
+			handle.hide();
+			ctx.ui.setFocus(ctx.editorContainer.children[0] ?? ctx.editor);
+			ctx.ui.requestRender();
+		});
+		const handle = ctx.ui.showOverlay(sheet, { anchor: "center", width: "90%", maxHeight: "90%" });
+		ctx.ui.setFocus(sheet);
+		ctx.ui.requestRender();
+		return;
+	}
 	const bindings = { keybindings: ctx.keybindings };
 	const block = new TranscriptBlock();
 	block.addChild(new DynamicBorder());

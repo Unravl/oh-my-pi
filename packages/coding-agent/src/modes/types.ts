@@ -56,6 +56,8 @@ import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 // FORK(council)
 import type { CouncilPaneComponent } from "./components/council-pane";
 import type { CouncilController } from "./controllers/council-controller";
+// FORK(plan-review)
+import type { PlanReviewController } from "../plan-review/controller";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -125,6 +127,8 @@ export interface InteractiveModeContext {
 	// FORK(council): Council pane and controller (interactive-mode.fork.ts); absent outside the TUI.
 	councilPane?: CouncilPaneComponent;
 	readonly councilController?: CouncilController;
+	// FORK(plan-review): Plan Reviewer controller (plan-review/controller.ts); absent outside the TUI.
+	readonly planReviewController?: PlanReviewController;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;
 	/** Whether the status/working row rendered lines in the latest frame; the band composer's editor top gap collapses only then. */

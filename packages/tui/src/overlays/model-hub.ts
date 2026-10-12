@@ -73,7 +73,7 @@ import {
 	type StripState as HubStripState,
 } from "./hub-frame";
 import { renderSegmentTrack } from "../chrome/segment-track";
-import { type CouncilRolesRow, ModelHubFork } from "./model-hub.fork";
+import { type CouncilRolesRow, councilRowKey, ModelHubFork } from "./model-hub.fork";
 
 const MODEL_HUB_BODY_MIN_WIDTH = 28;
 
@@ -382,7 +382,7 @@ function rolesRowKey(row: RolesRow, index: number): string {
 			return row.kind;
 		// FORK(council): Council rows (model-hub.fork.ts).
 		case "council":
-			return `council:${index}`;
+			return councilRowKey(row.row);
 	}
 }
 
@@ -1014,6 +1014,8 @@ export class ModelHubComponent implements Component {
 		let count = 2;
 		for (const role of this.#visibleRoleIds()) count += 1 + (chains[role]?.length ?? 0);
 		for (const key in chains) if (key.includes("/")) count += 1 + chains[key].length;
+		// FORK(council): council roles are listed as Council items, not generic roles.
+		count += this.#fork.pickerTotalAdjust(this.#visibleRoleIds(), chains);
 		return count;
 	}
 
@@ -2303,6 +2305,8 @@ export class ModelHubComponent implements Component {
 	/** One Roles-view command on the selected row (keys and action-bar buttons share it). */
 	#runRolesAction(action: RolesAction): void {
 		const row = this.#rolesRows[this.#roleIndex];
+		// FORK(council): role logic never runs on a Council row; the fork maps the shared commands.
+		if (row?.kind === "council") return this.#fork.runRolesAction(action, row.row);
 		const role = row?.kind === "role" ? row.role : undefined;
 		switch (action) {
 			case "pick":
@@ -3059,6 +3063,7 @@ export class ModelHubComponent implements Component {
 					const rowDef = this.#rolesRows[index];
 					if (!rowDef || rowDef.kind === "separator") return;
 					this.#focus = "list";
+					this.#fork.noteRowSelect(index); // FORK(council)
 					this.#roleIndex = index;
 					this.#activateRolesRow(rowDef);
 					break;
@@ -3088,6 +3093,10 @@ export class ModelHubComponent implements Component {
 					this.#activateStripChip();
 					break;
 				}
+				// FORK(council): a Council round chip click picks and applies it.
+				case "councilStrip":
+					this.#fork.selectStripChip(event.item);
+					break;
 				default:
 					return;
 			}
@@ -3137,6 +3146,9 @@ export class ModelHubComponent implements Component {
 		if (this.#assignmentPending) {
 			return node("spinner", { label: [span("Applying model…", "accent")] }, undefined, "status");
 		}
+		// FORK(council): a council notice reports a durable write, so it outranks the status text.
+		const councilNotice = this.#fork.nativeStatusNotice();
+		if (councilNotice) return node("text", { spans: councilNotice, truncate: "end" }, undefined, "status");
 		let spans: TspSpan[];
 		const assigning = this.#assigning;
 		if (assigning !== null) {
@@ -3256,6 +3268,9 @@ export class ModelHubComponent implements Component {
 				return node("item", { label: [span("  ↳ ", "dim"), span(rowDef.selector, "muted")] }, undefined, key);
 			case "role":
 				break;
+			// FORK(council): Council rows are native items and heads (model-hub.fork.ts).
+			case "council":
+				return this.#fork.describeListRow(rowDef.row, key, this.#roles, cycleOrder);
 		}
 		const role = rowDef.role;
 		const info = this.#settings.getRoleInfo(role);
@@ -3411,6 +3426,8 @@ export class ModelHubComponent implements Component {
 					order: this.#rolePickerOrder(),
 					selected: row && row.kind !== "separator" ? rolesRowKey(row, this.#roleIndex) : null,
 					total: this.#allRolesRowCount(),
+					// FORK(council): Council rows and strips bring their own actions, strip and focus.
+					...this.#fork.pickerProps(row, strip !== null, this.#roles),
 				},
 				this.#rolePreview(row),
 			);
@@ -3473,6 +3490,9 @@ export class ModelHubComponent implements Component {
 	/** What the hub is doing when it is more than browsing: applying, assigning, refreshing, a config error. */
 	#pickerSubtitle(entry: SidebarEntry, rolesView: boolean): TspPickerProps["subtitle"] {
 		if (this.#assignmentPending) return "Applying model…";
+		// FORK(council): a council notice reports a durable write, so it outranks the subtitle.
+		const councilNotice = this.#fork.nativeStatusNotice();
+		if (councilNotice) return councilNotice;
 		const assigning = this.#assigning;
 		if (assigning !== null) {
 			if (assigning.kind === "fallbackKey") return "New fallback chain — pick the model it protects";
@@ -3810,6 +3830,9 @@ export class ModelHubComponent implements Component {
 					return;
 				case "role":
 					break;
+				// FORK(council): Council rows are picker items of their own (model-hub.fork.ts).
+				case "council":
+					return this.#fork.pushPickerItem(items, row.row, id, this.#roles, cycleOrder);
 			}
 			const info = this.#settings.getRoleInfo(row.role);
 			const tag = info.tag ?? info.name ?? row.role;
@@ -3858,6 +3881,8 @@ export class ModelHubComponent implements Component {
 		};
 		open(this.#roleTab === "kind" ? "kind" : "chat", this.#roleTab === "kind" ? "Kind roles" : "Chat roles");
 		this.#rolesRows.forEach((row, index) => {
+			// FORK(council): Council rows bring their own group heads (model-hub.fork.ts).
+			if (this.#fork.pickerOrderRow(index, order, open)) return;
 			if (row.kind === "separator") {
 				const previous = this.#rolesRows[index - 1];
 				if (previous?.kind === "newRole") open("chains", "Model fallback chains");
@@ -3954,6 +3979,14 @@ export class ModelHubComponent implements Component {
 					}),
 				);
 				break;
+			// FORK(council): Council rows preview their roster settings (model-hub.fork.ts).
+			case "council":
+				children.push(
+					...this.#fork.describePreview(row.row, this.#roles, model =>
+						this.#browser.modelPreview(modelItem(model), "full", this.#currentSelector),
+					),
+				);
+				break;
 		}
 		this.#pickerRolePreview = { row, roles: this.#roles, rows: this.#rolesRows, revision, children };
 		return children;
@@ -3987,6 +4020,8 @@ export class ModelHubComponent implements Component {
 
 	/** Picker pointer events, each on the path of the key it stands for. */
 	#handlePickerEvent(event: PickerEvent): void {
+		// FORK(council): an open Council strip owns the sheet's events (model-hub.fork.ts).
+		if (this.#fork.handleStripPickerEvent(event)) return;
 		if (event.kind === "action" && event.act === CLOSE_ACTION.id) {
 			this.#cancel();
 			return;
@@ -4002,6 +4037,7 @@ export class ModelHubComponent implements Component {
 				const row = this.#rolesRows[index];
 				if (!row || row.kind === "separator") return;
 				this.#focus = "list";
+				this.#fork.noteRowSelect(index); // FORK(council)
 				this.#roleIndex = index;
 				if (event.kind === "activate") this.#activateRolesRow(row);
 				return;
@@ -4017,6 +4053,13 @@ export class ModelHubComponent implements Component {
 			if (!rolesView || this.#strip) return;
 			this.#focus = "list";
 			this.#runRolesAction(action);
+			return;
+		}
+		// FORK(council): Council action-bar buttons run their keys' paths (model-hub.fork.ts).
+		if (act.startsWith("council:")) {
+			if (!rolesView || this.#strip) return;
+			this.#focus = "list";
+			this.#fork.runPickerAction(act);
 			return;
 		}
 		switch (act) {
@@ -4105,6 +4148,9 @@ export class ModelHubComponent implements Component {
 	}
 
 	#describeStrip(): NativeNode | undefined {
+		// FORK(council): an open Council strip takes the footer.
+		const councilStrip = this.#fork.describeStrip();
+		if (councilStrip) return councilStrip;
 		const strip = this.#strip;
 		if (!strip) return undefined;
 		if (strip.kind === "name") {
@@ -4170,6 +4216,9 @@ export class ModelHubComponent implements Component {
 		const search = keys("type to search");
 		const kind = keys("kind", "alt+left", "alt+right");
 		const reorder = keys("reorder", "[", "]");
+		// FORK(council): an open Council strip advertises its own keys.
+		const councilStripHints = this.#fork.nativeStripHints();
+		if (councilStripHints) return councilStripHints;
 		const strip = this.#strip;
 		if (strip) {
 			switch (strip.kind) {
@@ -4229,6 +4278,9 @@ export class ModelHubComponent implements Component {
 				];
 			}
 			const row = this.#rolesRows[this.#roleIndex];
+			// FORK(council): Council rows advertise their own keys.
+			const councilRowHints = this.#fork.nativeRowHints();
+			if (councilRowHints) return councilRowHints;
 			const compaction =
 				this.#callbacks.onCompactionPointChange && this.#roleRowModel() ? keys("compaction limit", "k") : undefined;
 			if (row?.kind === "fallback") {

@@ -114,18 +114,29 @@ export interface CouncilResolvedRosterMember {
 	lens: string;
 }
 
+/**
+ * Who drafted the plan. Every new run is planned by the live Main session (`mode: "main"`): an
+ * informational identity with no child agents, refreshed from the live model when the draft is
+ * accepted. A manifest without `mode` was drafted by the legacy planner child agent.
+ */
 export interface CouncilPlannerSnapshot {
-	/** Model role the planner resolved through: `planner` when assigned, `slow` when it fell back. */
+	/** Absent on manifests written before Main planning = legacy planner subagent. */
+	mode?: "main" | "delegated";
+	/** `main` for a Main planner; a legacy child records the model role it resolved through. */
 	role: string;
+	/** `@main` for a Main planner. */
 	requestedSelector: string;
+	/** `provider/id`. */
 	resolvedModel: string;
 	effort: string | null;
-	/** Whether a live advisor watched the planner's turns. */
+	/**
+	 * Durable advisor marker. Always false for a Main planner, which follows the live session
+	 * advisor instead (projected live by the UI).
+	 */
 	advisor: boolean;
 	/**
-	 * Structured-subagent ids reserved for this role, appended one per launch and never cleared, so a
-	 * `history://` pointer survives schema retries and resumed re-runs. Optional so manifests written
-	 * before transcript pointers still parse.
+	 * Legacy planner child only: structured-subagent ids, one per launch, so a `history://` pointer
+	 * survives schema retries and resumed re-runs.
 	 */
 	agentIds?: string[];
 }
@@ -446,13 +457,14 @@ function validateUsage(value: unknown, field: string): void {
 }
 
 /**
- * Shared shape check for the optional `agentIds` transcript pointers on a member or planner record.
+ * Shared shape check for the optional `agentIds` transcript pointers on a member, legacy planner,
+ * or delegated adjudicator record.
  *
  * `attempts` bounds the list from above only. `#runRound` checkpoints `status=running, attempts=N`
  * before the attempt reserves its id, so a legitimately checkpointed row can carry fewer ids than
  * attempts; requiring a lower bound would reject a manifest the coordinator writes by design. Pass
- * `null` for the single-shot planner, whose ids accumulate across resumed re-runs with no attempt
- * counter to compare against.
+ * `null` for a lead, whose ids accumulate across resumed re-runs with no attempt counter to
+ * compare against.
  */
 function validateAgentIds(
 	record: Record<string, unknown>,
@@ -817,7 +829,7 @@ function decodeCouncilManifestV1(manifest: Record<string, unknown>): Record<stri
 	const config = isRecord(decoded.config) ? { ...decoded.config } : undefined;
 	const configuredRounds = config?.rounds === 2 ? 2 : 1;
 	if (config) {
-		config.advisor = { planner: false, reviewers: false, adjudicator: false };
+		config.advisor = { reviewers: false, adjudicator: false };
 		decoded.config = config;
 	}
 	if (Array.isArray(decoded.roster)) {
@@ -863,6 +875,72 @@ function decodeCouncilManifestV1(manifest: Record<string, unknown>): Record<stri
  */
 const advisorFlagRefusal = (origin: CouncilRunOrigin, scope: "planner" | "reviewers" | "adjudicator"): string =>
 	origin === "agent" ? "an agent-origin run never attaches an advisor" : `must match council.advisor.${scope}`;
+
+/**
+ * `config.advisor` in either durable shape: the current `{ reviewers, adjudicator }`, or the legacy
+ * shape that also carried the removed `planner` toggle. Returns the normalized current shape — key
+ * order matching `parseCouncilConfig`, so a resumed pre-upgrade run compares equal to a fresh
+ * dispatch config — plus the legacy toggle, when present, for the legacy planner's advisor check.
+ */
+function parseConfigAdvisor(value: unknown): { advisor: CouncilConfig["advisor"]; legacyPlanner?: boolean } {
+	const configAdvisor = requireRecord(value, "config.advisor");
+	const legacy = Object.hasOwn(configAdvisor, "planner");
+	assertExactKeys(
+		configAdvisor,
+		"config.advisor",
+		legacy ? ["planner", "reviewers", "adjudicator"] : ["reviewers", "adjudicator"],
+	);
+	const advisor = {
+		reviewers: requireBoolean(configAdvisor.reviewers, "config.advisor.reviewers"),
+		adjudicator: requireBoolean(configAdvisor.adjudicator, "config.advisor.adjudicator"),
+	};
+	if (!legacy) return { advisor };
+	return { advisor, legacyPlanner: requireBoolean(configAdvisor.planner, "config.advisor.planner") };
+}
+
+/**
+ * Validate the durable planner identity. A Main planner has one fixed shape; a legacy child
+ * (no `mode`, or `delegated`) keeps its historical checks, with the advisor flag compared against
+ * the legacy `council.advisor.planner` toggle only while the manifest still carries it — a resumed
+ * pre-upgrade run that re-checkpoints with the normalized config no longer has a toggle to compare.
+ */
+function validatePlannerSnapshot(
+	value: unknown,
+	origin: CouncilRunOrigin,
+	legacyPlannerAdvisor: boolean | undefined,
+): void {
+	const planner = requireRecord(value, "planner");
+	assertExactKeys(planner, "planner", [
+		"mode",
+		"role",
+		"requestedSelector",
+		"resolvedModel",
+		"effort",
+		"advisor",
+		"agentIds",
+	]);
+	if (Object.hasOwn(planner, "mode") && planner.mode !== "main" && planner.mode !== "delegated") {
+		invalid("planner.mode", "expected main or delegated");
+	}
+	const role = requireString(planner.role, "planner.role");
+	const requestedSelector = requireString(planner.requestedSelector, "planner.requestedSelector");
+	requireString(planner.resolvedModel, "planner.resolvedModel");
+	requireNullableString(planner.effort, "planner.effort");
+	const advisor = requireBoolean(planner.advisor, "planner.advisor");
+	if (planner.mode === "main") {
+		if (role !== "main") invalid("planner.role", "a main-session planner records role main");
+		if (requestedSelector !== "@main") invalid("planner.requestedSelector", "a main-session planner records @main");
+		if (advisor) invalid("planner.advisor", "a main-session planner follows the live session advisor");
+		if (Object.hasOwn(planner, "agentIds")) {
+			invalid("planner.agentIds", "a main-session planner spawns no child agents");
+		}
+		return;
+	}
+	if (legacyPlannerAdvisor !== undefined && advisor !== (origin !== "agent" && legacyPlannerAdvisor)) {
+		invalid("planner.advisor", advisorFlagRefusal(origin, "planner"));
+	}
+	validateAgentIds(planner, "planner", null);
+}
 
 /** Strictly parses the durable envelope. Referenced artifact content is verified by CouncilStorage.load. */
 export function parseCouncilManifest(value: unknown): CouncilManifest {
@@ -942,11 +1020,7 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 
 	const config = requireRecord(manifest.config, "config");
 	assertExactKeys(config, "config", ["rounds", "members", "advisor"]);
-	const configAdvisor = requireRecord(config.advisor, "config.advisor");
-	assertExactKeys(configAdvisor, "config.advisor", ["planner", "reviewers", "adjudicator"]);
-	for (const scope of ["planner", "reviewers", "adjudicator"] as const) {
-		requireBoolean(configAdvisor[scope], `config.advisor.${scope}`);
-	}
+	const { advisor: configAdvisor, legacyPlanner } = parseConfigAdvisor(config.advisor);
 	if (config.rounds !== 1 && config.rounds !== 2) invalid("config.rounds", "expected 1 or 2");
 	const configuredRounds: 1 | 2 = config.rounds;
 	if (!Array.isArray(config.members)) invalid("config.members", "expected an array");
@@ -986,17 +1060,7 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 		}
 	}
 
-	const planner = requireRecord(manifest.planner, "planner");
-	assertExactKeys(planner, "planner", ["role", "requestedSelector", "resolvedModel", "effort", "advisor", "agentIds"]);
-	requireString(planner.role, "planner.role");
-	requireString(planner.requestedSelector, "planner.requestedSelector");
-	requireString(planner.resolvedModel, "planner.resolvedModel");
-	requireNullableString(planner.effort, "planner.effort");
-	requireBoolean(planner.advisor, "planner.advisor");
-	if (planner.advisor !== (origin !== "agent" && configAdvisor.planner)) {
-		invalid("planner.advisor", advisorFlagRefusal(origin, "planner"));
-	}
-	validateAgentIds(planner, "planner", null);
+	validatePlannerSnapshot(manifest.planner, origin, legacyPlanner);
 
 	const adjudicator = requireRecord(manifest.adjudicator, "adjudicator");
 	assertExactKeys(adjudicator, "adjudicator", [
@@ -1120,7 +1184,9 @@ export function parseCouncilManifest(value: unknown): CouncilManifest {
 		invalid("failure", "failed run requires failure details");
 	if (state === "completed" && degraded) invalid("degraded", "completed run cannot be degraded");
 	if (state === "completed-degraded" && !degraded) invalid("degraded", "completed-degraded run must be degraded");
-	return manifest as unknown as CouncilManifest;
+	// The only normalization: `config.advisor` in its current shape. Copied rather than mutated so a
+	// caller's payload is never rewritten underneath it.
+	return { ...manifest, config: { ...config, advisor: configAdvisor } } as unknown as CouncilManifest;
 }
 
 export function isCouncilTerminalState(state: CouncilRunState): state is CouncilTerminalRunState {
@@ -1232,23 +1298,22 @@ export function normalizeRecoveredCouncilManifest(
 
 export interface CouncilResumeIdentity {
 	roster: readonly CouncilResolvedRosterMember[];
-	planner: CouncilPlannerSnapshot;
 	adjudicator: CouncilAdjudicatorSnapshot;
 }
 
 /** Which identity component blocked a resume, so the refusal can name it. */
-export type CouncilResumeIdentityMismatch = "roster/planner" | "adjudicator";
+export type CouncilResumeIdentityMismatch = "roster" | "adjudicator";
 
 /**
  * Compare the persisted identity against what a fresh preflight resolved.
  *
- * A Main-mode adjudicator on both sides is deliberately excluded: changing Main does not make an
- * otherwise identical run incompatible. Everything else about the adjudicator is compared —
- * including a `main` ⇄ `delegated` flip in either direction, which changes who spends and how the
- * verdict is produced.
+ * The planner is never compared: every run is planned by the live Main session, which is
+ * informational. A Main-mode adjudicator on both sides is excluded for the same reason. Everything
+ * else about the adjudicator is compared — including a `main` ⇄ `delegated` flip in either
+ * direction, which changes who spends and how the verdict is produced.
  */
 export function councilResumeMismatches(
-	manifest: Pick<CouncilManifest, "roster" | "planner" | "adjudicator">,
+	manifest: Pick<CouncilManifest, "roster" | "adjudicator">,
 	candidate: CouncilResumeIdentity,
 ): CouncilResumeIdentityMismatch[] {
 	const mismatches: CouncilResumeIdentityMismatch[] = [];
@@ -1269,13 +1334,7 @@ export function councilResumeMismatches(
 				persisted.rounds.every((round, position) => round === current.rounds[position])
 			);
 		});
-	const plannerMatches =
-		manifest.planner.role === candidate.planner.role &&
-		manifest.planner.requestedSelector === candidate.planner.requestedSelector &&
-		manifest.planner.resolvedModel === candidate.planner.resolvedModel &&
-		manifest.planner.effort === candidate.planner.effort &&
-		manifest.planner.advisor === candidate.planner.advisor;
-	if (!rosterMatches || !plannerMatches) mismatches.push("roster/planner");
+	if (!rosterMatches) mismatches.push("roster");
 	const delegatedEitherSide = manifest.adjudicator.mode === "delegated" || candidate.adjudicator.mode === "delegated";
 	if (
 		delegatedEitherSide &&

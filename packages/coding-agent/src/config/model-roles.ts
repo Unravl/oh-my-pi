@@ -12,7 +12,7 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { isValidThemeColor } from "@oh-my-pi/pi-tui/theme";
 import type { Settings } from "./settings";
-import { councilSlotLabel } from "./model-roles.fork";
+import { FORK_KNOWN_ROLE_IDS, forkRoleLabel } from "./model-roles.fork";
 
 import { cfgCycleOrder, cfgModelTags } from "./model-settings";
 
@@ -122,6 +122,8 @@ export function getKnownRoleIds(settings: Settings): string[] {
 		roles.push(role);
 	};
 
+	// FORK(plan-review): fork roles (Plan Reviewer) are listed in the Roles screen even while unassigned.
+	for (const role of FORK_KNOWN_ROLE_IDS) addRole(role);
 	for (const role of cfgCycleOrder.get(settings)) addRole(role);
 	for (const role in settings.getModelRoles()) addRole(role);
 	for (const role in cfgModelTags.get(settings)) addRole(role);
@@ -141,8 +143,8 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	if (configured) {
 		return {
 			tag: builtIn?.tag,
-			// FORK(council): an unnamed council roster slot reads as `Reviewer N`.
-			name: configured.name || builtIn?.name || councilSlotLabel(role) || role,
+			// FORK(council) FORK(plan-review): unnamed fork roles read as `Reviewer N` / `Plan Reviewer`.
+			name: configured.name || builtIn?.name || forkRoleLabel(role) || role,
 			color: configured.color && isValidThemeColor(configured.color) ? configured.color : builtIn?.color,
 			hidden: configured.hidden ?? builtIn?.hidden,
 			accepts: builtIn?.accepts ?? acceptsChat,
@@ -152,6 +154,6 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 
 	if (builtIn) return builtIn;
 
-	// FORK(council): an unnamed council roster slot reads as `Reviewer N`.
-	return { name: councilSlotLabel(role) ?? role, color: "muted", accepts: acceptsChat, section: "chat" };
+	// FORK(council) FORK(plan-review): unnamed fork roles read as `Reviewer N` / `Plan Reviewer`.
+	return { name: forkRoleLabel(role) ?? role, color: "muted", accepts: acceptsChat, section: "chat" };
 }

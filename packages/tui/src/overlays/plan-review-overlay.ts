@@ -52,7 +52,15 @@ import {
 	topBorderSplit,
 } from "../chrome/overlay-box";
 import { joinPlanSections, parsePlanSections, sectionDeletionSpan } from "./plan-toc";
-import { fitPlanReviewHeader, renderPlanReviewHeader, renderPlanReviewSplitHeader } from "./plan-review-overlay.fork";
+import {
+	describePlanReviewHeader,
+	fitPlanReviewHeader,
+	planReviewValidateHelp,
+	planReviewValidateHint,
+	planReviewValidateIndex,
+	renderPlanReviewHeader,
+	renderPlanReviewSplitHeader,
+} from "./plan-review-overlay.fork";
 import { padToWidth } from "../render/utils";
 import { renderSegmentTrack } from "../chrome/segment-track";
 import { formatKeyHint, formatKeyHints } from "../app-keybindings";
@@ -660,6 +668,13 @@ export class PlanReviewOverlay implements Component {
 			void this.callbacks.onCopyPlan(joinPlanSections(this.#sections));
 			return;
 		}
+		// FORK(plan-review): `v` commits "Validate plan" from any region, like Enter on that row.
+		const validateIndex = planReviewValidateIndex(this.#options, this.#disabled, keyData);
+		if (validateIndex !== undefined) {
+			this.#selectedIndex = validateIndex;
+			this.#confirmSelection();
+			return;
+		}
 		if (matchesKey(keyData, "tab") || keyData === "\t") {
 			this.#cycleRegion(1);
 			return;
@@ -1253,6 +1268,7 @@ export class PlanReviewOverlay implements Component {
 				break;
 		}
 		if (this.callbacks.onCopyPlan) parts.push(`${formatKeyHint("c")} copy`);
+		parts.push(...planReviewValidateHelp(this.#options)); // FORK(plan-review)
 		parts.push(`${formatKeyHint("tab")} regions`);
 		if (this.#externalEditorLabel && this.#focus !== "toc") parts.push(`${this.#externalEditorLabel} editor`);
 		parts.push(this.#helpSuffix ?? `${editorKey("tui.select.cancel")} cancel`);
@@ -1544,6 +1560,9 @@ export class PlanReviewOverlay implements Component {
 		const children: NativeChild[] = [];
 		const tools = this.#describeTools();
 		if (tools) children.push(tools);
+		// FORK(council): the full-width header (council run stats) above the plan.
+		const forkHeader = describePlanReviewHeader(this.#forkHeaderOptions);
+		if (forkHeader) children.push(forkHeader);
 		// The section a Contents jump targets scrolls to the body's top.
 		const jump = this.#jump;
 		const body = jump
@@ -1838,6 +1857,7 @@ export class PlanReviewOverlay implements Component {
 				);
 				break;
 		}
+		hints.push(planReviewValidateHint(this.#options)); // FORK(plan-review)
 		// Copy and the external editor are head buttons with their keycaps; the hints skip them.
 		hints.push(key("tab", "regions"));
 		hints.push(this.#helpSuffix ? { keys: [], label: this.#helpSuffix } : actionHint("tui.select.cancel", "cancel"));

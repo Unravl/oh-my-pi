@@ -3,11 +3,12 @@ import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { councilRoleLabel } from "../config/model-roles.fork";
 import type { Settings } from "../config/settings";
+import adjudicationTemplate from "../prompts/council/adjudication.md" with { type: "text" };
 import adjudicationRepairTemplate from "../prompts/council/adjudication-repair.md" with { type: "text" };
-import adjudicationRoundOneTemplate from "../prompts/council/adjudication-round-1.md" with { type: "text" };
-import adjudicationRoundTwoTemplate from "../prompts/council/adjudication-round-2.md" with { type: "text" };
 import memberTaskTemplate from "../prompts/council/member-task.md" with { type: "text" };
-import plannerTaskTemplate from "../prompts/council/planner-task.md" with { type: "text" };
+import planningTemplate from "../prompts/council/planning.md" with { type: "text" };
+import planningAcceptedTemplate from "../prompts/council/planning-accepted.md" with { type: "text" };
+import planningRepairTemplate from "../prompts/council/planning-repair.md" with { type: "text" };
 import councilSummaryTemplate from "../prompts/council/summary.md" with { type: "text" };
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -22,6 +23,7 @@ import {
 } from "../task/structured-subagent";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
+import type { CouncilAdjudicationHandler } from "../tools/resolve.fork";
 import {
 	COUNCIL_ADJUDICATOR_PROGRESS_ORDER,
 	COUNCIL_PLANNER_PROGRESS_ORDER,
@@ -35,6 +37,7 @@ import {
 import { sha256CouncilContent } from "./hash";
 import {
 	assertCouncilResumeRosterWithinLimit,
+	CouncilDispatchError,
 	type CouncilDispatchPlan,
 	type CouncilMainDispatchSnapshot,
 	councilChildMatchesPinnedModel,
@@ -47,6 +50,7 @@ import { COUNCIL_MEMBER_FAILURE_SANITIZE_LIMIT, sanitizeCouncilFailureText } fro
 import { inspectPromisedCouncilPublication, publishCouncilPlan } from "./publication";
 import {
 	COUNCIL_ADJUDICATION_INJECTION_CAP,
+	COUNCIL_PLAN_CHAR_LIMIT,
 	type CouncilAdjudication,
 	type CouncilFinding,
 	type CouncilPlannerOutput,
@@ -104,6 +108,10 @@ const COUNCIL_RESUME_DISCOVERY_LIMIT = 5;
 const COUNCIL_RUN_EVENT_CHAR_LIMIT = 300;
 /** Small pause between Main turn-acquisition retries after `AgentBusyError`. */
 const COUNCIL_MAIN_TURN_BUSY_BACKOFF_MS = 250;
+/** Idle-wait + prompt attempts before a Main turn acquisition gives up. */
+const COUNCIL_MAIN_TURN_ACQUISITION_ATTEMPTS = 3;
+/** Evidence version recorded on every draft Main submits (it carries no assumptions or blockers). */
+const COUNCIL_DRAFT_EVIDENCE_VERSION = "1.0.0";
 
 /**
  * Allowed predecessor states per target state. The run's state machine is a line
@@ -121,12 +129,23 @@ const COUNCIL_STATE_TRANSITIONS: Record<
 > = {
 	dispatching: [],
 	// `failed` seeds the resume entry states too: an operational failure (a flapping provider, a
-	// missed planner draft) is resumable by design, and only `planner-schema`/`EEXIST` are terminal
+	// missed draft) is resumable by design, and only `planner-schema`/`EEXIST` are terminal
 	// refusals — those never reach this write because `resume()` throws before rebinding.
 	planning: ["dispatching", "interrupted", "failed", "cancelling", "publishing"],
 	// `reviewing` may enter `publishing` directly: a resumed run that replays a persisted final
-	// round never re-enters `adjudicating`, so publication still has to be reachable.
-	reviewing: ["planning", "adjudicating", "round-transition", "interrupted", "failed", "cancelling", "publishing"],
+	// round never re-enters `adjudicating`, so publication still has to be reachable. `dispatching`
+	// is a predecessor because an agent-convened run arrives with its draft already persisted and
+	// never plans.
+	reviewing: [
+		"dispatching",
+		"planning",
+		"adjudicating",
+		"round-transition",
+		"interrupted",
+		"failed",
+		"cancelling",
+		"publishing",
+	],
 	"awaiting-main": ["reviewing", "cancelling", "publishing"],
 	adjudicating: ["reviewing", "awaiting-main", "cancelling", "publishing"],
 	"round-transition": ["adjudicating", "cancelling", "publishing"],
@@ -167,10 +186,8 @@ export interface CouncilCoordinatorHost {
 export interface CouncilKickoffPreview {
 	runId: string;
 	resumed: boolean;
-	/** `provider/id`. */
+	/** Main's `provider/id`: the live session plans every run. */
 	plannerModel: string;
-	/** Resolved advisor model watching the planner, when one is attached. */
-	plannerAdvisorModel?: string;
 	adjudicator: {
 		mode: "main" | "delegated";
 		/** `provider/id`. */
@@ -200,7 +217,7 @@ export function formatCouncilKickoff(preview: CouncilKickoffPreview): string {
 		rounds.push(`round ${round}: [${serving.join(", ")}]`);
 	}
 	return sanitizeText(
-		`${preview.resumed ? "Resuming" : "Starting"} ${preview.runId}: planner=${preview.plannerModel}${advisorSuffix(preview.plannerAdvisorModel)}, adjudicator=${preview.adjudicator.model} (${preview.adjudicator.mode})${advisorSuffix(preview.adjudicator.advisorModel)}, ${rounds.join(", ")}.`,
+		`${preview.resumed ? "Resuming" : "Starting"} ${preview.runId}: planner=${preview.plannerModel} (main), adjudicator=${preview.adjudicator.model} (${preview.adjudicator.mode})${advisorSuffix(preview.adjudicator.advisorModel)}, ${rounds.join(", ")}.`,
 	);
 }
 
@@ -229,6 +246,14 @@ export interface CouncilRunOptions {
 	 * Defaults to `command`.
 	 */
 	origin?: CouncilRunOrigin;
+	/** Agent origin: the caller's own Markdown draft. REQUIRED for origin "agent" on start(); ignored by resume(). */
+	draft?: string;
+	/**
+	 * TUI: the user can converse with Main while the run is live, so Main planning has no turn
+	 * budget — a planning turn that ends without a submission means Main asked the user something.
+	 * Default false (bounded: the assignment plus one repair turn).
+	 */
+	conversationalPlanning?: boolean;
 }
 
 export interface CouncilMemberLiveProgress {
@@ -254,15 +279,15 @@ export interface CouncilMemberLiveProgress {
 }
 
 /**
- * The one council child currently running alone in its phase: the planner always, a delegated
- * adjudicator always, a review round only when exactly one roster member runs it. Set
- * synchronously at launch so a mirror can start filtering before the child's first event, and
- * cleared wherever `#liveMembers` is cleared.
+ * The one council child currently running alone in its phase: a delegated adjudicator always, a
+ * review round only when exactly one roster member runs it. Set synchronously at launch so a
+ * mirror can start filtering before the child's first event, and cleared wherever `#liveMembers`
+ * is cleared.
  */
 export interface CouncilSoloChild {
 	agentId: string;
 	label: string;
-	kind: "planner" | "member" | "adjudicator";
+	kind: "member" | "adjudicator";
 	round: number;
 	order: number;
 }
@@ -272,9 +297,31 @@ export interface CouncilCoordinatorSnapshot {
 	members: CouncilMemberLiveProgress[];
 	mainTurnOwned: boolean;
 	soloChild?: CouncilSoloChild;
+	/** Present only while the Main planning phase is open (handler installed, no draft accepted yet). */
+	mainPlanning?: { streaming: boolean };
 }
 
 type CoordinatorListener = (snapshot: CouncilCoordinatorSnapshot) => void;
+
+/**
+ * The open Main planning phase: the `xd://council` handler installed on the council slot across
+ * any number of Main turns, the session subscription that meters Main's spend and streaming state,
+ * and the acceptance latch the coordinator waits on.
+ */
+interface MainPlanningPhase {
+	generation: number;
+	handler: CouncilAdjudicationHandler;
+	open: boolean;
+	streaming: boolean;
+	/** Every assistant message Main completed since the phase opened. */
+	usage: CouncilUsage;
+	accepted: CouncilPlannerOutput | undefined;
+	acceptance: PromiseWithResolvers<void>;
+	unsubscribe: () => void;
+}
+
+/** How a coordinator-initiated planning turn ended. */
+type PlanningTurnOutcome = { kind: "ended"; error?: unknown } | { kind: "exhausted" };
 
 interface PersistedPlannerMetadata {
 	assumptions: string[];
@@ -360,13 +407,18 @@ function rosterFromPlan(plan: CouncilDispatchPlan): CouncilResolvedRosterMember[
 	}));
 }
 
-function plannerFromPlan(plan: CouncilDispatchPlan): CouncilPlannerSnapshot {
+/**
+ * Durable planner identity: the live Main session. Informational — never compared on resume — and
+ * advisor-free, because a main-session planner follows the live session advisor instead.
+ */
+function plannerFromMain(main: CouncilMainDispatchSnapshot): CouncilPlannerSnapshot {
 	return {
-		role: plan.planner.role,
-		requestedSelector: plan.planner.requestedSelector,
-		resolvedModel: modelIdentity(plan.planner.model),
-		effort: nullableEffort(plan.planner.effort),
-		advisor: plan.planner.advisor,
+		mode: "main",
+		role: "main",
+		requestedSelector: "@main",
+		resolvedModel: modelIdentity(main.model),
+		effort: nullableEffort(main.effort),
+		advisor: false,
 	};
 }
 
@@ -412,17 +464,11 @@ function sameJson(left: unknown, right: unknown): boolean {
 	return JSON.stringify(left) === JSON.stringify(right);
 }
 
-type CouncilResumeMismatch =
-	| "roster/planner"
-	| "adjudicator"
-	| "config"
-	| "task"
-	| "repository root"
-	| "instruction snapshot";
+type CouncilResumeMismatch = "roster" | "adjudicator" | "config" | "task" | "repository root" | "instruction snapshot";
 
 /** Why a resume was refused, in the operator's terms rather than the identity check's field names. */
 const RESUME_MISMATCH_SENTENCES: Record<CouncilResumeMismatch, string> = {
-	"roster/planner": "the council roster changed since this run started",
+	roster: "the council roster changed since this run started",
 	adjudicator: "the council adjudicator changed",
 	config: "council settings changed",
 	task: "the task text differs",
@@ -607,6 +653,15 @@ export class CouncilCoordinator {
 	#setupInFlight = false;
 	#executionSettlement: PromiseWithResolvers<void> | undefined;
 	#soloChild: CouncilSoloChild | undefined;
+	/** The open Main planning phase, if any. */
+	#planning: MainPlanningPhase | undefined;
+	/**
+	 * Whether a coordinator-initiated planning turn currently holds Main. Cancellation aborts only
+	 * this turn, never a turn the user started while the planning handler was installed.
+	 */
+	#planningTurnInFlight = false;
+	/** Per-run: whether Main planning is conversational (no turn budget) or bounded. */
+	#conversationalPlanning = false;
 
 	completion: Promise<void> | undefined;
 	snapshot: CouncilManifest | undefined;
@@ -696,9 +751,20 @@ export class CouncilCoordinator {
 		let dispatch: CouncilDispatchPlan | undefined;
 		let beganExecution = false;
 		try {
+			const origin = options?.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN;
+			// The calling agent is the planner of an agent-convened run: without its draft there is
+			// nothing to review, and Main cannot plan while that agent's tool call holds the turn.
+			if (origin === "agent" && options?.draft === undefined) {
+				throw new CouncilDispatchError(
+					"COUNCIL_DRAFT_INVALID",
+					"An agent-convened council plan requires the caller's complete Markdown draft.",
+				);
+			}
+			this.#conversationalPlanning = options?.conversationalPlanning === true;
 			dispatch = await preflightCouncilDispatch(this.#host, task, {
 				signal: this.#abortController.signal,
-				origin: options?.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN,
+				origin,
+				...(options?.draft === undefined ? {} : { draft: options.draft }),
 			});
 			this.#abortController.signal.throwIfAborted();
 			const activeCoordinator = activeCoordinators.get(dispatch.sessionId);
@@ -706,9 +772,9 @@ export class CouncilCoordinator {
 				throw new Error("A council run is already active in this session; use /council status.");
 			}
 			activeCoordinators.set(dispatch.sessionId, this);
-			// Main-mode only: a delegated adjudicator never installs an `xd://council` handler, so it
-			// must not be refused for a surface it does not use.
-			if (dispatch.adjudicator.mode === "main") this.#assertAdjudicationSurface();
+			// Only a run where Main plans or adjudicates submits through `xd://council`; a supplied
+			// draft with a delegated adjudicator must not be refused for a surface it does not use.
+			if (!dispatch.draft || dispatch.adjudicator.mode === "main") this.#assertMainSubmissionSurface();
 			this.#storage = createCouncilStorage(this.#host.toolSession);
 			const existing = await this.#storage.list();
 			this.#abortController.signal.throwIfAborted();
@@ -724,6 +790,19 @@ export class CouncilCoordinator {
 			this.#abortController.signal.throwIfAborted();
 			this.#clearLiveTelemetry();
 			this.#emit();
+			// A supplied draft is durable before kickoff, so this run never enters Main planning —
+			// not even when resumed.
+			if (dispatch.draft) {
+				try {
+					await this.#persistDraft(dispatch.draft, this.#abortController.signal);
+				} catch (error) {
+					if (!isAbort(error, this.#abortController.signal)) {
+						await this.#fail("planner", error, errorCode(error));
+						await this.#sendSummary();
+					}
+					throw error;
+				}
+			}
 			this.#resumeExecution = false;
 			await this.#announceKickoff(dispatch, false, options);
 			this.#begin(dispatch);
@@ -811,7 +890,7 @@ export class CouncilCoordinator {
 		if (!this.#executionInFlight) return;
 		this.#abortController?.abort();
 		const drains: Promise<unknown>[] = [];
-		if (this.#ownsCurrentMainTurn()) {
+		if (this.#ownsCurrentMainTurn() || this.#planningTurnInFlight) {
 			drains.push(this.#host.session.abort().then(() => this.#host.session.waitForIdle()));
 		}
 		if (this.#executionSettlement) drains.push(this.#executionSettlement.promise);
@@ -851,7 +930,7 @@ export class CouncilCoordinator {
 				drainFailure ??= error;
 			});
 		const drains: Promise<unknown>[] = [observe(cancellingCheckpoint)];
-		if (this.#ownsCurrentMainTurn()) {
+		if (this.#ownsCurrentMainTurn() || this.#planningTurnInFlight) {
 			drains.push(observe(this.#host.session.abort().then(() => this.#host.session.waitForIdle())));
 		}
 		if (this.completion) drains.push(observe(this.completion));
@@ -947,7 +1026,12 @@ export class CouncilCoordinator {
 				if (key.startsWith(`${manifest.runId}:`)) this.#lifecycleKeys.delete(key);
 			}
 			await this.#assertResumePublicationAvailable(manifest);
-			if (dispatch.adjudicator.mode === "main") this.#assertAdjudicationSurface();
+			const origin = manifest.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN;
+			// Main plans again only for a command-origin run with no draft yet; an agent-origin run
+			// without one fails in execution (`COUNCIL_PLAN_MISSING`), since only its caller could draft.
+			const mainPlans = origin === "command" && !manifest.planVersions.some(version => version.kind === "draft");
+			if (mainPlans || dispatch.adjudicator.mode === "main") this.#assertMainSubmissionSurface();
+			this.#conversationalPlanning = options?.conversationalPlanning === true;
 			delete this.snapshot.failure;
 			delete this.snapshot.timestamps.finishedAt;
 			delete this.snapshot.timestamps.interruptedAt;
@@ -956,6 +1040,9 @@ export class CouncilCoordinator {
 			if (dispatch.adjudicator.mode === "main") {
 				this.snapshot.adjudicator = adjudicatorFromPlan(dispatch, this.#now(), manifest.instructionSnapshot.sha256);
 			}
+			// A run Main is about to plan records the live Main as its planner — also replacing a
+			// legacy planner child's identity. A run that already holds a draft keeps whoever drafted it.
+			if (mainPlans) this.snapshot.planner = plannerFromMain(dispatch.planner);
 			// The rebind target is derived from the persisted plan history, never a fresh run's line:
 			// a resumed run starts in `planning` (no draft yet) or re-enters `reviewing`.
 			this.#writeState(this.snapshot.planVersions.length === 0 ? "planning" : "reviewing");
@@ -1033,7 +1120,6 @@ export class CouncilCoordinator {
 			runId: this.snapshot!.runId,
 			resumed,
 			plannerModel: modelIdentity(dispatch.planner.model),
-			...(dispatch.planner.advisor && advisorModel ? { plannerAdvisorModel: advisorModel } : {}),
 			adjudicator: {
 				mode: dispatch.adjudicator.mode,
 				model: modelIdentity(dispatch.adjudicator.model),
@@ -1090,6 +1176,7 @@ export class CouncilCoordinator {
 		} finally {
 			this.#setOwnedMainTurn(undefined);
 			this.#stopMainTelemetry();
+			if (this.#planning) this.#endPlanning(this.#planning);
 			this.#handlerGeneration = undefined;
 			if (this.snapshot && activeCoordinators.get(this.snapshot.sessionId) === this) {
 				activeCoordinators.delete(this.snapshot.sessionId);
@@ -1105,7 +1192,7 @@ export class CouncilCoordinator {
 
 	async #execute(dispatch: CouncilDispatchPlan, signal: AbortSignal): Promise<void> {
 		await this.#emitKickoffEvent();
-		const planner = await this.#loadOrRunPlanner(dispatch, signal);
+		const planner = await this.#loadOrPlanDraft(dispatch, signal);
 		signal.throwIfAborted();
 		let plan = planner.plan;
 		let priorAdjudication: CouncilAdjudication | undefined;
@@ -1187,7 +1274,11 @@ export class CouncilCoordinator {
 		await this.#settle(this.snapshot!.degraded ? "completed-degraded" : "completed");
 	}
 
-	async #loadOrRunPlanner(dispatch: CouncilDispatchPlan, signal: AbortSignal): Promise<CouncilPlannerOutput> {
+	/**
+	 * The draft every review round starts from: the persisted one when it exists (an agent's
+	 * supplied draft, or a resumed run that already has one), otherwise Main plans it in-session.
+	 */
+	async #loadOrPlanDraft(dispatch: CouncilDispatchPlan, signal: AbortSignal): Promise<CouncilPlannerOutput> {
 		const draft = this.snapshot!.planVersions.find(version => version.kind === "draft");
 		if (draft) {
 			const stored = await this.#storage!.readArtifact(draft.artifact);
@@ -1195,91 +1286,285 @@ export class CouncilCoordinator {
 			const frame = decodeMetadataFrame<PersistedPlannerMetadata>(stored, PLANNER_METADATA_MARKER);
 			return validateCouncilPlannerOutput({ plan: frame.content, ...frame.metadata });
 		}
+		if ((this.snapshot!.origin ?? DEFAULT_COUNCIL_RUN_ORIGIN) === "agent") {
+			const error = new Error(
+				"This agent-convened council run has no draft to review, and only the agent that convened it could supply one; start a new run.",
+			);
+			await this.#fail("planner", error, "COUNCIL_PLAN_MISSING");
+			throw error;
+		}
+		return this.#planWithMain(dispatch, signal);
+	}
+
+	/**
+	 * Main plans in-session. A hidden `council-planning` assignment is prompted when Main is idle,
+	 * and the planning handler stays on the council slot across any number of Main turns until a
+	 * valid raw-Markdown draft arrives through `xd://council`, the run is cancelled, or — bounded
+	 * mode only — the assignment and one repair turn both end without one.
+	 *
+	 * Conversational mode has no turn budget: a turn that ends without a submission means Main asked
+	 * the user something, and the user's reply starts the next turn. Acceptance resolves the phase
+	 * immediately; Main's turn is never awaited past it.
+	 */
+	async #planWithMain(dispatch: CouncilDispatchPlan, signal: AbortSignal): Promise<CouncilPlannerOutput> {
 		await this.#setState("planning");
-		const assignment = prompt.render(plannerTaskTemplate, { task: dispatch.task, repositoryRoot: dispatch.repoRoot });
-		const label = `Council planner ${this.snapshot!.runId}`;
-		// Reserve the child's id before launch. Learning it from `AgentProgress` instead would be racy:
-		// the executor emits raw subagent events *before* it processes progress, and progress is
-		// coalesced for ~150 ms, so a short child's first tool call — or its entire message — would be
-		// dropped by any consumer that waits for a progress tick to discover the id.
-		const agentId = await reserveStructuredSubagentId(this.#host.toolSession, { label, inspectOnly: true });
-		this.#recordAgentId(this.snapshot!.planner, agentId);
-		await this.#checkpoint();
-		this.#setSoloChild({
-			agentId,
-			label,
-			kind: "planner",
-			round: COUNCIL_PLANNER_PROGRESS_ROUND,
-			order: COUNCIL_PLANNER_PROGRESS_ORDER,
-		});
-		let result: StructuredSubagentResult;
-		try {
-			result = await this.#runCouncilChildWithRetry({
-				...dispatch.plannerRequest,
-				assignment,
-				identity: { id: agentId, label, inspectOnly: true },
-				index: 0,
-				signal,
-				onProgress: progress => this.#capturePlannerProgress(agentId, progress),
-			});
-		} catch (error) {
-			this.#setSoloChild(undefined);
-			if (isAbort(error, signal)) throw abortError();
-			await this.#fail("planner", error, errorCode(error));
-			throw error;
-		}
-		this.#setSoloChild(undefined);
-		this.#liveMembers.delete(this.#memberProgressKey(COUNCIL_PLANNER_PROGRESS_ROUND, COUNCIL_PLANNER_PROGRESS_ORDER));
-		if (!this.snapshot || isCouncilTerminalState(this.snapshot.state)) throw abortError();
-		this.snapshot.plannerUsage ??= zeroCouncilUsage();
-		this.#captureUsage(result, this.snapshot.plannerUsage);
-		await this.#checkpoint();
 		signal.throwIfAborted();
+		const conversational = this.#conversationalPlanning;
+		const reviewerCount = this.snapshot!.rounds[0]?.members.length ?? 0;
+		const mainAdjudicates = dispatch.adjudicator.mode === "main";
+		const phase = this.#openPlanning(
+			prompt.render(planningAcceptedTemplate, { reviewerCount, mainAdjudicates }),
+			signal,
+		);
+		const assignment = prompt.render(planningTemplate, {
+			task: dispatch.task,
+			repositoryRoot: dispatch.repoRoot,
+			planCharLimit: COUNCIL_PLAN_CHAR_LIMIT,
+			reviewerCount,
+			mainAdjudicates,
+			conversational,
+		});
+		const turns = conversational ? [assignment] : [assignment, prompt.render(planningRepairTemplate, {})];
+		let exhausted = false;
+		let lastTurnError: unknown;
 		try {
-			this.#assertPinnedModel(result, modelIdentity(dispatch.planner.model));
-		} catch (error) {
-			await this.#fail("planner", error, errorCode(error));
+			for (const content of turns) {
+				if (phase.accepted) break;
+				const turn = this.#runPlanningTurn(phase, content, signal);
+				const settled = await abortable(
+					Promise.race([phase.acceptance.promise.then(() => undefined), turn]),
+					signal,
+				);
+				if (settled?.kind === "exhausted") {
+					exhausted = true;
+					break;
+				}
+				if (settled?.error !== undefined) {
+					lastTurnError = settled.error;
+					logger.warn("Council planning turn failed", {
+						runId: this.snapshot?.runId,
+						error: errorText(settled.error),
+					});
+				}
+			}
+			if (!phase.accepted && conversational && !exhausted) await abortable(phase.acceptance.promise, signal);
+		} finally {
+			this.#endPlanning(phase);
+		}
+		signal.throwIfAborted();
+		const draft = phase.accepted;
+		if (!draft) {
+			const error = exhausted
+				? new Error(
+						`Council Main turn acquisition failed after ${COUNCIL_MAIN_TURN_ACQUISITION_ATTEMPTS} attempts; Main never became idle and promptable for the planning assignment.`,
+					)
+				: new Error(
+						`Main ended ${turns.length} planning turns without submitting a valid council draft to xd://council${lastTurnError === undefined ? "" : `; the last turn failed: ${errorText(lastTurnError)}`}`,
+					);
+			await this.#fail(
+				"planner",
+				error,
+				exhausted ? "COUNCIL_MAIN_TURN_ACQUISITION_EXHAUSTED" : "COUNCIL_PLAN_MISSING",
+			);
 			throw error;
 		}
-		const structuredOutput = result.result.structuredOutput;
-		let planner: CouncilPlannerOutput | undefined;
-		if (structuredOutput?.status === "invalid" && structuredOutput.data !== undefined) {
+		// The planner identity is whoever Main is when the draft lands; model switches mid-conversation
+		// are the operator's prerogative and never refuse the draft.
+		const model = this.#host.session.model;
+		if (model) {
+			this.snapshot!.planner = {
+				...this.snapshot!.planner,
+				resolvedModel: modelIdentity(model),
+				effort: nullableEffort(resolveCouncilMainEffort(model, this.#host.session.thinkingLevel)),
+			};
+		}
+		await this.#persistDraft(draft, signal);
+		return draft;
+	}
+
+	/**
+	 * Install the planning handler on the council slot and meter Main through session events.
+	 * Spend is counted from `message_end` rather than a `session.messages` slice, because a long
+	 * planning conversation can be compacted underneath the phase.
+	 */
+	#openPlanning(acceptedText: string, signal: AbortSignal): MainPlanningPhase {
+		if (this.#host.toolSession.peekCouncilHandler?.()) throw new Error("Another council handler is active");
+		const generation = ++this.#mainTurnGeneration;
+		const phase: MainPlanningPhase = {
+			generation,
+			handler: async payload => {
+				if (!phase.open || signal.aborted || this.#handlerGeneration !== generation) {
+					return {
+						content: [{ type: "text" as const, text: "Council planning is no longer active." }],
+						isError: true,
+					};
+				}
+				let draft: CouncilPlannerOutput;
+				try {
+					draft = validateCouncilPlannerOutput({
+						plan: payload.trim(),
+						assumptions: [],
+						blockers: [],
+						evidenceVersion: COUNCIL_DRAFT_EVIDENCE_VERSION,
+					});
+				} catch (error) {
+					return {
+						content: [{ type: "text" as const, text: `Invalid council draft: ${errorText(error)}` }],
+						isError: true,
+					};
+				}
+				if (phase.accepted) {
+					return {
+						content: [{ type: "text" as const, text: "Council draft was already accepted." }],
+						isError: true,
+					};
+				}
+				phase.accepted = draft;
+				phase.acceptance.resolve();
+				return { content: [{ type: "text" as const, text: acceptedText }] };
+			},
+			open: true,
+			streaming: this.#host.session.isStreaming,
+			usage: zeroCouncilUsage(),
+			accepted: undefined,
+			acceptance: Promise.withResolvers<void>(),
+			unsubscribe: () => {},
+		};
+		this.#planning = phase;
+		this.#handlerGeneration = generation;
+		this.#host.toolSession.setCouncilHandler!(phase.handler);
+		phase.unsubscribe = this.#host.session.subscribe(event => {
+			if (this.#planning !== phase) return;
+			if (event.type === "agent_start" || event.type === "agent_end") {
+				const streaming = event.type === "agent_start";
+				if (phase.streaming === streaming) return;
+				phase.streaming = streaming;
+				this.#emit();
+				return;
+			}
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			const usage = event.message.usage;
+			phase.usage.requests += 1;
+			phase.usage.tokens += usage.input + usage.output + usage.cacheWrite;
+			phase.usage.cost += usage.cost.total;
+			this.#setPlanningRow(phase);
+			this.#emit();
+		});
+		this.#setPlanningRow(phase);
+		this.#emit();
+		return phase;
+	}
+
+	/** Main's live planning row, under the reserved planner coordinates. */
+	#setPlanningRow(phase: MainPlanningPhase): void {
+		if (!this.snapshot || isCouncilTerminalState(this.snapshot.state)) return;
+		const key = this.#memberProgressKey(COUNCIL_PLANNER_PROGRESS_ROUND, COUNCIL_PLANNER_PROGRESS_ORDER);
+		this.#liveMembers.set(key, {
+			agentId: this.snapshot.mainAgentId,
+			round: COUNCIL_PLANNER_PROGRESS_ROUND,
+			role: "main",
+			order: COUNCIL_PLANNER_PROGRESS_ORDER,
+			attempt: 1,
+			status: "running",
+			recentOutput: [],
+			requests: phase.usage.requests,
+			tokens: phase.usage.tokens,
+			cost: phase.usage.cost,
+		});
+	}
+
+	/**
+	 * Close the planning phase: clear our handler, stop metering, and charge Main's planning spend.
+	 * Charged and dropped in one synchronous step — the pane sums the durable bucket with the live
+	 * row, so an emit in between would count the phase twice or blank the cell. Idempotent; the
+	 * caller checkpoints (a terminalizer persists it on the failure paths).
+	 */
+	#endPlanning(phase: MainPlanningPhase): void {
+		if (this.#planning !== phase) return;
+		this.#planning = undefined;
+		phase.open = false;
+		phase.unsubscribe();
+		if (this.#handlerGeneration === phase.generation) {
+			if (this.#host.toolSession.peekCouncilHandler?.() === phase.handler) {
+				this.#host.toolSession.setCouncilHandler?.(null);
+			}
+			this.#handlerGeneration = undefined;
+		}
+		if (this.snapshot && !isCouncilTerminalState(this.snapshot.state) && phase.usage.requests > 0) {
+			this.snapshot.plannerUsage ??= zeroCouncilUsage();
+			const sink = this.snapshot.plannerUsage;
+			sink.requests += phase.usage.requests;
+			sink.tokens += phase.usage.tokens;
+			sink.cost += phase.usage.cost;
+			this.snapshot.usage.requests += phase.usage.requests;
+			this.snapshot.usage.tokens += phase.usage.tokens;
+			this.snapshot.usage.cost += phase.usage.cost;
+		}
+		this.#liveMembers.delete(this.#memberProgressKey(COUNCIL_PLANNER_PROGRESS_ROUND, COUNCIL_PLANNER_PROGRESS_ORDER));
+		this.#emit();
+	}
+
+	/**
+	 * One coordinator-initiated planning turn: wait for Main to go idle, then prompt the hidden
+	 * assignment. Retries `AgentBusyError` within the shared acquisition budget. Unlike adjudication
+	 * there is no model/effort identity gate and no owned turn: the user keeps steering Main freely.
+	 * Never rejects except on abort; a failed turn is reported as an outcome.
+	 */
+	async #runPlanningTurn(
+		phase: MainPlanningPhase,
+		content: string,
+		signal: AbortSignal,
+	): Promise<PlanningTurnOutcome> {
+		const runId = this.snapshot!.runId;
+		for (let attempt = 0; attempt < COUNCIL_MAIN_TURN_ACQUISITION_ATTEMPTS; attempt++) {
+			await abortable(this.#host.session.waitForIdle(), signal);
+			// A submission from a user-initiated turn may already have closed the phase.
+			if (!phase.open) return { kind: "ended" };
 			try {
-				planner = validateCouncilPlannerOutput(structuredOutput.data);
+				await this.#host.session.promptCustomMessage(
+					{
+						customType: "council-planning",
+						content,
+						display: false,
+						details: { runId, generation: phase.generation },
+					},
+					{
+						onPromptStart: () => {
+							this.#planningTurnInFlight = true;
+						},
+					},
+				);
+				return { kind: "ended" };
 			} catch (error) {
-				await this.#fail("planner-schema", error, "COUNCIL_PLANNER_INVALID");
-				throw error;
+				if (error instanceof AgentBusyError) {
+					await abortable(Bun.sleep(COUNCIL_MAIN_TURN_BUSY_BACKOFF_MS), signal);
+					continue;
+				}
+				if (signal.aborted) throw abortError();
+				return { kind: "ended", error };
+			} finally {
+				this.#planningTurnInFlight = false;
 			}
 		}
-		try {
-			this.#assertChildResult(result, modelIdentity(dispatch.planner.model));
-		} catch (error) {
-			await this.#fail("planner", error, errorCode(error));
-			throw error;
-		}
-		if (!planner) {
-			try {
-				planner = validateCouncilPlannerOutput(structuredOutput?.data);
-			} catch (error) {
-				await this.#fail("planner-schema", error, "COUNCIL_PLANNER_INVALID");
-				throw error;
-			}
-		}
+		return { kind: "exhausted" };
+	}
+
+	/** Durable draft in the one format every reader expects: plan plus the planner metadata frame. */
+	async #persistDraft(draft: CouncilPlannerOutput, signal: AbortSignal): Promise<void> {
 		const metadata: PersistedPlannerMetadata = {
-			assumptions: planner.assumptions,
-			blockers: planner.blockers,
-			evidenceVersion: planner.evidenceVersion,
+			assumptions: draft.assumptions,
+			blockers: draft.blockers,
+			evidenceVersion: draft.evidenceVersion,
 		};
 		const artifact = await this.#storage!.writeArtifact(
 			this.snapshot!.runId,
 			"draft.md",
-			planner.plan + encodeMetadata(PLANNER_METADATA_MARKER, metadata),
+			draft.plan + encodeMetadata(PLANNER_METADATA_MARKER, metadata),
 		);
 		signal.throwIfAborted();
 		this.snapshot!.planVersions.push({ version: 1, round: 0, kind: "draft", artifact, createdAt: this.#now() });
 		await this.#checkpoint();
 		signal.throwIfAborted();
-		return planner;
 	}
 
 	async #runRound(
@@ -1520,18 +1805,6 @@ export class CouncilCoordinator {
 		return `${round}:${order}`;
 	}
 
-	/** Planner telemetry shares `#liveMembers` under a reserved out-of-band round/order key. */
-	#capturePlannerProgress(agentId: string, progress: AgentProgress): void {
-		this.#captureLiveProgress(
-			agentId,
-			COUNCIL_PLANNER_PROGRESS_ROUND,
-			"planner",
-			COUNCIL_PLANNER_PROGRESS_ORDER,
-			1,
-			progress,
-		);
-	}
-
 	#captureProgress(agentId: string, round: number, record: CouncilRoundMemberRecord, progress: AgentProgress): void {
 		this.#captureLiveProgress(agentId, round, record.role, record.order, record.attempts, progress);
 	}
@@ -1581,7 +1854,6 @@ export class CouncilCoordinator {
 		reports: BoundedCouncilReports,
 		gradeSlots: readonly number[],
 	): string {
-		const template = roundNumber === 1 ? adjudicationRoundOneTemplate : adjudicationRoundTwoTemplate;
 		const plannerBasis =
 			roundNumber === 1
 				? planner
@@ -1596,7 +1868,9 @@ export class CouncilCoordinator {
 							evidenceVersion: planner.evidenceVersion,
 						},
 					};
-		return prompt.render(template, {
+		return prompt.render(adjudicationTemplate, {
+			round: roundNumber,
+			roundTwo: roundNumber !== 1,
 			task: dispatch.task,
 			repositoryRoot: dispatch.repoRoot,
 			plannerOutput: JSON.stringify(plannerBasis),
@@ -2353,7 +2627,7 @@ export class CouncilCoordinator {
 			timestamps: { createdAt: now, updatedAt: now, startedAt: now },
 			config: structuredClone(dispatch.config),
 			roster,
-			planner: plannerFromPlan(dispatch),
+			planner: plannerFromMain(dispatch.planner),
 			adjudicator: adjudicatorFromPlan(dispatch, now, instructionArtifact.sha256),
 			instructionSnapshot: {
 				artifact: instructionArtifact,
@@ -2383,15 +2657,12 @@ export class CouncilCoordinator {
 		persistedInstructions: CouncilInstructionSnapshot,
 	): Promise<void> {
 		const roster = rosterFromPlan(dispatch);
-		const planner = plannerFromPlan(dispatch);
 		const adjudicator = adjudicatorFromPlan(
 			dispatch,
 			manifest.adjudicator.capturedAt,
 			manifest.instructionSnapshot.sha256,
 		);
-		const mismatches: CouncilResumeMismatch[] = [
-			...councilResumeMismatches(manifest, { roster, planner, adjudicator }),
-		];
+		const mismatches: CouncilResumeMismatch[] = [...councilResumeMismatches(manifest, { roster, adjudicator })];
 		if (!sameJson(manifest.config, dispatch.config)) mismatches.push("config");
 		if (manifest.task !== dispatch.task) mismatches.push("task");
 		if (manifest.repoRoot !== dispatch.repoRoot) mismatches.push("repository root");
@@ -2450,18 +2721,23 @@ export class CouncilCoordinator {
 
 	#applyInstructionSnapshot(dispatch: CouncilDispatchPlan, snapshot: CouncilInstructionSnapshot): void {
 		dispatch.instructions = structuredClone(snapshot);
-		dispatch.plannerRequest.additionalContextFiles = structuredClone(snapshot.contextFiles);
 		for (const request of dispatch.memberRequests) {
 			request.additionalContextFiles = structuredClone(snapshot.contextFiles);
 		}
 	}
 
-	#assertAdjudicationSurface(): void {
+	/**
+	 * Main submits both its draft and its adjudication through `xd://council`, which dispatches to
+	 * the ToolSession council handler slot. Required whenever Main will plan or adjudicate in-session.
+	 */
+	#assertMainSubmissionSurface(): void {
 		if (!this.#host.toolSession.setCouncilHandler || !this.#host.toolSession.peekCouncilHandler) {
-			throw new Error("Council adjudication requires the ToolSession council handler surface");
+			throw new Error(
+				"Council requires the ToolSession council handler surface for Main's xd://council submissions",
+			);
 		}
 		if (this.#host.toolSession.peekCouncilHandler()) {
-			throw new Error("Another council adjudication handler is already active");
+			throw new Error("Another council handler is already active");
 		}
 	}
 
@@ -2477,6 +2753,7 @@ export class CouncilCoordinator {
 			members: [...this.#liveMembers.values()].map(progress => structuredClone(progress)),
 			mainTurnOwned: this.#ownsCurrentMainTurn(),
 			...(this.#soloChild ? { soloChild: { ...this.#soloChild } } : {}),
+			...(this.#planning?.open ? { mainPlanning: { streaming: this.#planning.streaming } } : {}),
 		};
 	}
 
@@ -2570,7 +2847,7 @@ export class CouncilCoordinator {
 			const manifest = this.snapshot ? structuredClone(this.snapshot) : undefined;
 			if (!manifest || !this.#storage) return;
 			const load = await loadCouncilAdjudications(this.#storage, manifest);
-			// No `adjudicatorAdvisor` here on purpose: this projection is persisted and re-derived from
+			// No `mainAdvisor` here on purpose: this projection is persisted and re-derived from
 			// the manifest alone on every rebuild, so a live-session marker would vanish on reload.
 			const stats = summarizeCouncilRun(manifest, load.adjudications, {
 				adjudicationsUnreadable: load.unreadable,
@@ -2601,9 +2878,11 @@ export class CouncilCoordinator {
 			)
 			.join(", ");
 		const adjudicator = `${manifest.adjudicator.resolvedModel} (${manifest.adjudicator.mode})`;
+		const planner =
+			manifest.planner.mode === "main" ? `Main (${manifest.planner.resolvedModel})` : manifest.planner.resolvedModel;
 		await this.#emitLifecycleEvent(
 			"kickoff",
-			`Council ${manifest.runId} ${this.#resumeExecution ? "resumed" : "started"}: planner ${manifest.planner.resolvedModel}, adjudicator ${adjudicator}, ${roster.length} member(s) [${models}], ${manifest.rounds.length} round(s).`,
+			`Council ${manifest.runId} ${this.#resumeExecution ? "resumed" : "started"}: planner ${planner}, adjudicator ${adjudicator}, ${roster.length} member(s) [${models}], ${manifest.rounds.length} round(s).`,
 		);
 	}
 

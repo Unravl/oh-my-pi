@@ -2,6 +2,7 @@
  * Local-fork slash-command registry extensions for `./builtin-registry`: the `/council` command
  * family, composed inline hints, and the council runtime callbacks of the TUI `handle` adapter.
  */
+import type { CouncilDemoScenario } from "../council/demo";
 import type { InteractiveModeContext } from "../modes/types";
 import { buildStaticInlineHint } from "./builtin-completions";
 import type { ForkSlashCommandRuntime } from "./types.fork";
@@ -21,12 +22,15 @@ export function withStaticInlineHint(subcommandHint: InlineHint, inlineHint: str
 	return argumentText => subcommandHint(argumentText) ?? staticHint(argumentText);
 }
 
-/** Council callbacks for the TUI adaptation of a text-mode `handle`. */
+/** Council callbacks and flags for the TUI adaptation of a text-mode `handle`. */
 export function tuiCouncilRuntime(ctx: InteractiveModeContext): ForkSlashCommandRuntime {
+	const council = ctx.councilController;
 	return {
 		openCouncilConfig: () => ctx.showModelSelector({ section: "council" }),
 		holdTurn: task => {
 			void task.catch(() => undefined);
 		},
+		councilConversational: true,
+		...(council ? { playCouncilDemo: (scenario: CouncilDemoScenario) => council.playDemo(scenario) } : {}),
 	};
 }

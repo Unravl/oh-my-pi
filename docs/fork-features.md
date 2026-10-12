@@ -6,6 +6,8 @@ Fork-only docs:
 
 - [Council](./council.md) — `/council`, its settings, Model Hub roster, keys, and `xd://council`.
 - [Tools › convene](./tools/convene.md) — the agent-facing council tool.
+- [Plan Reviewer](./fork-plan-review.md) — `Validate plan` / `v` on the plan screen, the `planReviewer` role, `plan.autoReview`, and `xd://triage`.
+- [Loadouts](./fork-loadouts.md) — `/loadout`, `--loadout`, and named, session-frozen bundles of model roles, council, advisor, and compaction settings.
 - [Adding a provider (KDL rule tree)](./fork-adding-a-provider.md) — current provider-authoring guide.
 - `.omp/rules/council-invariants.md` — always-apply project rule carrying the council code invariants for agents working in this repo.
 
@@ -20,6 +22,10 @@ Extends [Providers](./providers.md) and [Environment variables](./environment-va
 `inferhub` is InferHub's OpenAI-compatible model router. Issue or manage a key at `https://inferhub.dev/dashboard/keys`; keys start with `sk-airo-`, and models are addressed as `<upstream>/<model-id>` (for example `cb/glm-5.3` or `ocg/kimi-k3`), with `zai/glm-5.3` as the default. The model list is discovered live from `https://api.inferhub.dev/v1/models`, which requires the key, and usage is billed per token in USDC against a prepaid balance topped up on Solana.
 
 `INFERHUB_API_KEY` is consumed via `getEnvApiKey()` when using the `inferhub` provider: OpenAI-compatible router at `https://api.inferhub.dev/v1`; models are USDC-billed per token against a prepaid balance; `/v1/models` requires the key.
+
+## Settings isolation between running sessions
+
+Overrides [Settings](./settings.md): upstream has interactive and RPC/RPC-UI hosts watch `config.yml`, project settings sources, and `--config` overlays, and hot-reload them. The fork does not start that watcher (`FORK(settings-isolation)` in `packages/coding-agent/src/main.ts`), so a model or role assignment saved by one running omp session does not retarget other sessions that are already open; it applies to instances started afterward. Hand edits to those files likewise reach only new instances. Task/eval dispatch still re-reads persisted settings before resolving a subagent's policy, as upstream does.
 
 ## Image describe mode
 

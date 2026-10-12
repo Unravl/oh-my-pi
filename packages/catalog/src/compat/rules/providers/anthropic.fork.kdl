@@ -1,0 +1,13 @@
+// FORK(haiku-100k): local-only context window for the 100k Haiku copy.
+//
+// `claude-haiku-5-5-100k` classifies as the Haiku 5.5 lineage, so the class
+// rule in `classes/anthropic.kdl` stamps the 1M window onto it. This exact-id
+// patch overrides only the copy; `claude-haiku-5-5` keeps 1M.
+
+provider "anthropic" {
+	models "claude-haiku-5-5-100k" {
+		limits-patch {
+			context-window 100000
+		}
+	}
+}

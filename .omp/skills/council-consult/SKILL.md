@@ -5,7 +5,7 @@ description: Put a hard engineering decision to the model council and reconcile 
 
 # Consulting the council
 
-The `convene` tool hands you the operator's roster of independently-assigned frontier models. `consult` asks them one question in parallel and returns their prose answers. `plan` runs the whole machine — planner, reviewers, adjudicator — and returns one adjudicated plan.
+The `convene` tool hands you the operator's roster of independently-assigned frontier models. `consult` asks them one question in parallel and returns their prose answers. `plan` puts your own draft plan through the whole machine — reviewers, then an adjudicator — and returns one adjudicated plan.
 
 Neither is a search. Reviewers get `read`, `grep`, `glob`, `lsp`, `ast_grep` and nothing else: exactly your read tools, minus the ability to run anything. **If your own tools can settle it, they add nothing and cost real money.**
 
@@ -57,7 +57,7 @@ You get N independent answers. They were written without seeing each other, so t
 
 ## When to escalate to `plan`
 
-`plan` costs the full roster plus a planner and an adjudicator, and takes ten minutes and up. It earns that only when the *plan itself* is the deliverable: a change large enough that a wrong phase order costs hours, and you want it adversarially reviewed before writing code. It returns a brief for you at `local://council-<slug>-brief.md`; it is deliberately never offered to the user for approval, and it never becomes "the" plan.
+`plan` costs the full roster plus an adjudicator, and takes ten minutes and up. It earns that only when the *plan itself* is the deliverable: a change large enough that a wrong phase order costs hours, and you want it adversarially reviewed before writing code. You are the planner: investigate, settle open questions with the user through `ask` (record their answers under `### User decisions` in `Context`; reviewers treat them as authoritative), then pass your complete draft as `draft` — the five H2 headings `## Context`, `## Approach`, `## Critical files & anchors`, `## Verification`, `## Assumptions & contingencies`, in order. A missing or invalid draft is refused before anything is spent. It returns a brief for you at `local://council-<slug>-brief.md`; it is deliberately never offered to the user for approval, and it never becomes "the" plan.
 
 `plan` runs only in the main session. Subagents get `consult`.
 

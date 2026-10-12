@@ -22,8 +22,17 @@ declare module "./structured-subagent" {
 		 * Child execution root. Agent/capability discovery intentionally remains bound to the parent session snapshot/cwd.
 		 */
 		cwd?: string;
-		/** Replace the selected agent's tools for this invocation. Presence also disables spawning and prewalk. */
+		/**
+		 * Replace the selected agent's tools for this invocation. Presence also drops the agent's
+		 * prewalk and frontmatter `spawns`; only {@link spawns} can re-enable spawning.
+		 */
 		tools?: readonly string[];
+		/**
+		 * Agent names this child may spawn via `task`. Survives a {@link tools} replacement, puts `task`
+		 * on the child's tool list when non-empty, and lets `task` through the plan-mode filter (the
+		 * caller vouches that every named agent is read-only). Depth limits still apply.
+		 */
+		spawns?: readonly string[];
 		/** Suppress every tool source except the explicit host tool list and required yield tool. */
 		restrictToolNames?: boolean;
 		/**
@@ -63,7 +72,8 @@ const PLAN_MODE_TOOL_LOOKUP: Readonly<Record<string, true>> = {
 /**
  * Apply request-level tool replacement and tool-name restriction to an upstream-resolved policy.
  * A caller tool list replaces the agent's (intersected with the plan-mode read-only slate in plan
- * mode) and drops spawning/prewalk; a restricted child never joins IRC.
+ * mode) and drops prewalk and the agent's own spawns; a non-empty request `spawns` allowlist then
+ * re-enables spawning with `task` on the list. A restricted child never joins IRC.
  */
 export function withForkPolicy(
 	request: StructuredSubagentRequest,
@@ -72,15 +82,25 @@ export function withForkPolicy(
 	const restrictToolNames =
 		policy.planMode || request.restrictToolNames === true || request.session.restrictToolNames === true;
 	const tools = request.tools;
-	const effectiveAgent =
-		tools === undefined
-			? policy.effectiveAgent
-			: {
-					...policy.effectiveAgent,
-					tools: policy.planMode ? tools.filter(tool => PLAN_MODE_TOOL_LOOKUP[tool] === true) : [...tools],
-					spawns: undefined,
-					prewalk: undefined,
-				};
+	const spawns = request.spawns?.length ? [...request.spawns] : undefined;
+	let effectiveAgent = policy.effectiveAgent;
+	if (tools !== undefined) {
+		effectiveAgent = {
+			...effectiveAgent,
+			tools: policy.planMode ? tools.filter(tool => PLAN_MODE_TOOL_LOOKUP[tool] === true) : [...tools],
+			spawns: undefined,
+			prewalk: undefined,
+		};
+	}
+	if (spawns !== undefined) {
+		// The allowlisted agents are the caller's read-only vouch, so `task` joins even a plan-mode slate.
+		const agentTools = effectiveAgent.tools;
+		effectiveAgent = {
+			...effectiveAgent,
+			tools: agentTools && !agentTools.includes("task") ? [...agentTools, "task"] : agentTools,
+			spawns,
+		};
+	}
 	return {
 		...policy,
 		effectiveAgent,

@@ -71,6 +71,7 @@ import { VideoError, buildVideoContactSheetPng, probeVideo } from "../../utils/v
 import { isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
 import { resizeImage } from "../../utils/image-resize";
 
+import { bindLoadoutInteractive } from "../../loadout/interactive";
 import { cfgCycleOrder } from "../../config/model-settings";
 import {
 	cfgBareExitOnEmptySession,
@@ -586,6 +587,9 @@ export class InputController {
 			} else if (this.ctx.councilController?.hasActiveCouncil()) {
 				// FORK(council): once Main is idle, Council owns Esc before draft preservation and double-Esc.
 				this.ctx.councilController.cancelCouncilRun();
+			} else if (this.ctx.planReviewController?.isRunning()) {
+				// FORK(plan-review): once Main is idle, Esc cancels a running Plan Reviewer.
+				this.ctx.planReviewController.cancel();
 			} else if (this.ctx.editor.getText().trim()) {
 				// Esc must not destroy an in-progress draft.
 				this.ctx.lastEscapeTime = 0;
@@ -759,6 +763,8 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 		};
+		// FORK(loadout): `~` on an empty composer cycles loadouts; the status bar shows the active one.
+		bindLoadoutInteractive(this.ctx);
 	}
 
 	#handleFocusedLeftTap(): void {

@@ -74,16 +74,17 @@ export function zeroCouncilUsage(): CouncilUsage {
 }
 
 /**
- * A settled council child's charge, with its attached advisor folded in.
+ * A settled council child's charge, with its attached advisor and spawned subagents folded in.
  *
- * The advisor runs its own model on its own ledger and never reaches the child's `requests`/`tokens`,
- * so every council surface that reports spend has to fold it the same way — otherwise the `++`
- * marker beside a role has no number behind it, and the aggregate stops reconciling with the
- * per-role buckets. One definition, used by the durable run and by a consult.
+ * The advisor and any `council-scout` the child spawns run on their own ledgers and never reach the
+ * child's `requests`/`tokens`, so every council surface that reports spend has to fold them the same
+ * way — otherwise the `++` marker beside a role has no number behind it, and the aggregate stops
+ * reconciling with the per-role buckets. One definition, used by the durable run and by a consult.
  */
 export function councilChildUsage(result: StructuredSubagentResult): CouncilUsage {
 	const child = result.result;
 	const advisor = child.advisorUsage;
+	const subagents = child.subagentUsage;
 	const rawCost = child.usage?.cost;
 	const cost =
 		typeof rawCost === "number"
@@ -92,9 +93,9 @@ export function councilChildUsage(result: StructuredSubagentResult): CouncilUsag
 				? rawCost.total
 				: 0;
 	return {
-		requests: child.requests + (advisor?.requests ?? 0),
-		tokens: child.tokens + (advisor?.tokens ?? 0),
-		cost: Math.max(0, Number.isFinite(cost) ? cost : 0) + (advisor?.cost ?? 0),
+		requests: child.requests + (advisor?.requests ?? 0) + (subagents?.requests ?? 0),
+		tokens: child.tokens + (advisor?.tokens ?? 0) + (subagents?.tokens ?? 0),
+		cost: Math.max(0, Number.isFinite(cost) ? cost : 0) + (advisor?.cost ?? 0) + (subagents?.cost ?? 0),
 	};
 }
 
@@ -205,11 +206,12 @@ export interface CouncilRunStatsOptions {
 	 */
 	adjudicationsUnreadable?: boolean;
 	/**
-	 * Live-session marker for a `mode: "main"` adjudicator **only**, which follows the global
-	 * `advisor.enabled` and is therefore unknowable from the manifest. It is ignored for a delegated
-	 * adjudicator, whose marker is durable on `manifest.adjudicator.advisor`.
+	 * Live-session marker: whether the session advisor watches Main. Applied to the planner row when
+	 * `planner.mode === "main"` and to the adjudicator row when `adjudicator.mode === "main"`, both of
+	 * which follow the global `advisor.enabled` and are therefore unknowable from the manifest. A
+	 * legacy planner child and a delegated adjudicator keep their durable markers.
 	 */
-	adjudicatorAdvisor?: boolean;
+	mainAdvisor?: boolean;
 }
 
 /**
@@ -262,7 +264,7 @@ export function summarizeCouncilRun(
 			kind: "planner",
 			model: manifest.planner.resolvedModel,
 			effort: manifest.planner.effort,
-			advisor: manifest.planner.advisor,
+			advisor: manifest.planner.mode === "main" ? options.mainAdvisor === true : manifest.planner.advisor,
 			attempts: plannerRowStatus(manifest) === "pending" ? 0 : 1,
 			status: plannerRowStatus(manifest),
 			usage: manifest.plannerUsage ? { ...manifest.plannerUsage } : { requests: 0, tokens: 0, cost: 0 },
@@ -328,7 +330,7 @@ export function summarizeCouncilRun(
 		effort: manifest.adjudicator.effort,
 		// A delegated adjudicator's advisor is durable, so a rebuilt card keeps the marker; a
 		// main-mode one follows the live session and can only be known from the caller.
-		advisor: delegated ? manifest.adjudicator.advisor : options.adjudicatorAdvisor === true,
+		advisor: delegated ? manifest.adjudicator.advisor : options.mainAdvisor === true,
 		// One child id is reserved per delegated attempt, so `agentIds` is the attempt count. In main
 		// mode there is no child and every adjudication turn is one request, so requests are attempts,
 		// a reading that only holds because no advisor traffic is folded into a live session's turn.

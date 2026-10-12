@@ -10,10 +10,16 @@
  * so the small pieces the editor needs before any host callback runs are mirrored below.
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspPickerAction, TspPickerGroup, TspPickerItem, TspPickerProps, TspSpan } from "@oh-my-pi/pi-wire";
 import { Input } from "../components/input";
 import { matchesSelectCancel, matchesSelectDown, matchesSelectUp } from "../keybinding-matchers";
 import { extractPrintableText, matchesKey } from "../keys";
+import { col, node, span, text } from "../native/describe";
+import type { NativeChild, NativeNode } from "../native/node";
+import { actionHint, type NativeHint } from "../native/overlay";
+import { CLOSE_ACTION, type PickerEvent, pickerAction } from "../native/picker";
 import { shortenPath, thinkingLevelGlyph } from "../render/render-utils";
 import { theme } from "../theme/theme";
 import { getConfiguredThinkingLevelMetadata } from "../thinking";
@@ -21,6 +27,20 @@ import { truncateToWidth, visibleWidth } from "../utils";
 import { type HubFrame, moveStripSelection, type StripChip } from "./hub-frame";
 import type { RoleAssignment, RoleAssignments } from "./model-browser";
 import type { ModelHubCallbacks, ModelHubSource, ModelRoleSelectionScope } from "./model-hub";
+import {
+	type CouncilNativeView,
+	type CouncilRowVerb,
+	councilActionVerb,
+	councilGroupHead,
+	councilListRow,
+	councilPickerItem,
+	councilPreview,
+	councilRowActions,
+	councilRowHints,
+	councilRowKey,
+} from "./model-hub-native.fork";
+
+export { councilRowKey };
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Host contract
@@ -29,7 +49,7 @@ import type { ModelHubCallbacks, ModelHubSource, ModelRoleSelectionScope } from 
 /** Which reviewer group a roster row renders under. */
 type CouncilRoundGroup = 1 | 2;
 /** Per-role advisor toggles surfaced beside the Council roster. */
-export type CouncilAdvisorScope = "planner" | "reviewers" | "adjudicator";
+export type CouncilAdvisorScope = "reviewers" | "adjudicator";
 
 /** Structural view of one persisted council roster row (`council.members[]`). */
 export interface CouncilMemberSetting {
@@ -76,7 +96,7 @@ export interface ModelHubCouncilSource {
 	resolveCouncilMemberSelector(role: string): CouncilMemberSelectorResolution;
 	/** True while `council.members` is misplaced in project settings, which locks roster rows. */
 	isProjectScopedCouncilRoster(): boolean;
-	/** Stable display label for a council roster slot or lead (`Reviewer N`, `Planner`, …). */
+	/** Stable display label for a council roster slot or lead (`Reviewer N`, `Adjudicator`, …). */
 	councilRoleLabel(role: string): string;
 }
 
@@ -211,7 +231,10 @@ const ROLE_LABEL_COLUMN_DIVISOR = 3;
 
 // Pure council-roster grammar mirrored from the host's `council/config` module — the hub renders
 // and validates rows with it before any host callback runs. Keep in lockstep with the original.
-const COUNCIL_LEAD_ROLES: readonly string[] = ["planner", "adjudicator"];
+/** Council leads with a Model Hub row. The planner is always the main session, so it has none. */
+const COUNCIL_LEAD_ROLES: readonly string[] = ["adjudicator"];
+/** Ids no new role may take: every lead, plus `planner`, which stays reserved as a roster id. */
+const COUNCIL_RESERVED_ROLES: readonly string[] = ["planner", ...COUNCIL_LEAD_ROLES];
 /** Representability ceiling on reviewers that actually run in a configured round. */
 const COUNCIL_MAX_ACTIVE_REVIEWERS = 64;
 
@@ -322,7 +345,7 @@ export class ModelHubFork {
 	 */
 	#unassignedCount = 0;
 	/** `council.advisor.*`, read with the same tolerance as `council.rounds`. */
-	#advisor: Record<CouncilAdvisorScope, boolean> = { planner: false, reviewers: false, adjudicator: false };
+	#advisor: Record<CouncilAdvisorScope, boolean> = { reviewers: false, adjudicator: false };
 	/** Transient council notice on the status row: a scope warning or a failed roster move. */
 	#statusNotice: { text: string; tone: "warning" | "error" } | undefined;
 	#strip: CouncilStrip | null = null;
@@ -434,7 +457,6 @@ export class ModelHubFork {
 			this.#rounds = rawRounds === 2 ? 2 : 1;
 			this.#roundsInvalid = rawRounds !== undefined && rawRounds !== 1 && rawRounds !== 2;
 			this.#advisor = {
-				planner: this.#rawAdvisorFlag(source, "planner"),
 				reviewers: this.#rawAdvisorFlag(source, "reviewers"),
 				adjudicator: this.#rawAdvisorFlag(source, "adjudicator"),
 			};
@@ -529,16 +551,17 @@ export class ModelHubFork {
 
 	/**
 	 * Council leads and roster members are rendered in the Council section, so they must not also
-	 * appear in the generic role list.
+	 * appear in the generic role list. A leftover `planner` assignment is no lead any more and stays
+	 * listed here, where it can be cleared.
 	 */
 	genericRoles(roles: string[]): string[] {
 		if (!this.#source) return roles;
 		return roles.filter(role => !this.#rosterRoleIds.has(role) && !COUNCIL_LEAD_ROLES.includes(role));
 	}
 
-	/** A new generic role must not take a roster or lead id. */
+	/** A new generic role must not take a roster or reserved council id. */
 	reservesRole(name: string): boolean {
-		return this.#source !== undefined && (this.#rosterRoleIds.has(name) || COUNCIL_LEAD_ROLES.includes(name));
+		return this.#source !== undefined && (this.#rosterRoleIds.has(name) || COUNCIL_RESERVED_ROLES.includes(name));
 	}
 
 	/**
@@ -575,16 +598,12 @@ export class ModelHubFork {
 	}
 
 	/**
-	 * What an unassigned lead falls back to. Rendered in place of `unassigned` so a Planner or
-	 * Adjudicator nobody pinned reads as configured — which it is — rather than broken.
+	 * What the unassigned adjudicator falls back to. Rendered in place of `unassigned` so an
+	 * adjudicator nobody pinned reads as configured — which it is — rather than broken.
 	 */
-	#leadFallbackText(role: string, roles: RoleAssignments): string {
-		if (role === "adjudicator") {
-			const model = roles.default?.model ?? roles.slow?.model;
-			return model ? `main session model (${model.provider}/${model.id})` : "main session model";
-		}
-		const slow = roles.slow?.model;
-		return slow ? `slow role (${slow.provider}/${slow.id})` : "slow role";
+	#leadFallbackText(roles: RoleAssignments): string {
+		const model = roles.default?.model ?? roles.slow?.model;
+		return model ? `main session model (${model.provider}/${model.id})` : "main session model";
 	}
 
 	/** The Council section, inserted after the generic roles' "+ New role…" row. */
@@ -631,23 +650,11 @@ export class ModelHubFork {
 		rows.push(
 			council({
 				kind: "councilLead",
-				role: "planner",
-				label: "Planner",
-				fallbackText: this.#leadFallbackText("planner", roles),
-			}),
-			council({
-				kind: "councilLead",
 				role: "adjudicator",
 				label: "Adjudicator",
-				fallbackText: this.#leadFallbackText("adjudicator", roles),
+				fallbackText: this.#leadFallbackText(roles),
 			}),
 			council({ kind: "councilRounds", rounds: this.#rounds, invalid: this.#roundsInvalid }),
-			council({
-				kind: "councilAdvisor",
-				scope: "planner",
-				label: "Planner advisor",
-				enabled: this.#advisor.planner,
-			}),
 			council({
 				kind: "councilAdvisor",
 				scope: "reviewers",
@@ -999,7 +1006,41 @@ export class ModelHubFork {
 		}
 	}
 
+	/** Keys of a Council row, each mapped onto the {@link #runRowVerb} command the action bar also runs. */
 	#handleRowKey(row: CouncilRow, data: string): void {
+		if (matchesKey(data, "enter") || matchesKey(data, "return") || data === "\n") {
+			this.#runRowVerb(row, "activate");
+			return;
+		}
+		if (matchesKey(data, "space") && this.#runRowVerb(row, "toggle")) return;
+		if (matchesKey(data, "delete") && this.#runRowVerb(row, "remove")) return;
+		if (matchesKey(data, "backspace") || matchesKey(data, "delete")) return;
+		// Reordering: [ / shift+↑ moves the member earlier, ] / shift+↓ later; on the rounds row they pick 1 or 2.
+		const printable = extractPrintableText(data);
+		const earlier = matchesKey(data, "shift+up") || printable === "[";
+		const later = matchesKey(data, "shift+down") || printable === "]";
+		if (earlier || later) {
+			this.#runRowVerb(row, earlier ? "earlier" : "later");
+			return;
+		}
+		if (printable === " ") {
+			// A bare printable space toggles members and advisors only, never the rounds track.
+			if (row.kind !== "councilRounds") this.#runRowVerb(row, "toggle");
+			return;
+		}
+		if (printable === "x") {
+			this.#runRowVerb(row, "unassign");
+			return;
+		}
+		if (printable === "r" && this.#runRowVerb(row, "round")) return;
+		if (printable === "n") this.#runRowVerb(row, "rename");
+	}
+
+	/**
+	 * One Council row command; keys and the native action bar both run it. False when `verb` does
+	 * nothing on `row`, so a key can fall through exactly as it did before the action bar existed.
+	 */
+	#runRowVerb(row: CouncilRow, verb: CouncilRowVerb): boolean {
 		// A project-scoped roster renders read-only: every roster edit writes the global key, which is
 		// not the file the refusal is about. Lead rows write `modelRoles` and advisor rows write
 		// `council.advisor.*`, so neither is locked by a misplaced roster.
@@ -1007,51 +1048,40 @@ export class ModelHubFork {
 		const roundsRow = row.kind === "councilRounds" && !this.#rowsLocked ? row : undefined;
 		const leadRole = row.kind === "councilLead" ? row.role : undefined;
 		const advisorScope = row.kind === "councilAdvisor" ? row.scope : undefined;
-		if (matchesKey(data, "enter") || matchesKey(data, "return") || data === "\n") {
-			this.activateRow(row);
-			return;
-		}
-		if (matchesKey(data, "space")) {
-			if (advisorScope) this.#toggleAdvisor(advisorScope);
-			else if (roundsRow) this.#setRounds(roundsRow.rounds === 1 ? 2 : 1);
-			else if (memberRole) this.#toggleMember(memberRole);
-			if (advisorScope || roundsRow || memberRole) return;
-		}
-		if (memberRole && matchesKey(data, "delete")) {
-			this.#removeMember(memberRole);
-			return;
-		}
-		if (matchesKey(data, "backspace") || matchesKey(data, "delete")) return;
-		// Reordering: [ / shift+↑ moves the member earlier, ] / shift+↓ later; on the rounds row they pick 1 or 2.
-		const printable = extractPrintableText(data);
-		const earlier = matchesKey(data, "shift+up") || printable === "[";
-		const later = matchesKey(data, "shift+down") || printable === "]";
-		if (earlier || later) {
-			if (memberRole) this.#moveMember(memberRole, earlier ? -1 : 1);
-			else if (roundsRow) this.#setRounds(earlier ? 1 : 2);
-			return;
-		}
-		if (printable === " ") {
-			if (memberRole) this.#toggleMember(memberRole);
-			else if (advisorScope) this.#toggleAdvisor(advisorScope);
-			return;
-		}
-		if (printable === "x") {
-			const role = leadRole ?? memberRole;
-			if (role) this.#unassign(role);
-			return;
-		}
-		if (printable === "r" && memberRole) {
-			this.#cycleMemberRound(memberRole);
-			return;
-		}
-		if (printable === "n") {
-			// A lead rename writes `modelTags[role].name` only: `planner`/`adjudicator` are reserved as
-			// roster ids, and the durable role id — which `modelRoles` and every refusal remedy name —
-			// is never touched, exactly as for a reviewer row.
-			const role = leadRole ?? memberRole;
-			if (role) this.#openDisplayNameStrip(role);
-			else if (row.kind === "newCouncilMember") this.activateRow(row);
+		switch (verb) {
+			case "activate":
+				this.activateRow(row);
+				return true;
+			case "toggle":
+				if (advisorScope) this.#toggleAdvisor(advisorScope);
+				else if (roundsRow) this.#setRounds(roundsRow.rounds === 1 ? 2 : 1);
+				else if (memberRole) this.#toggleMember(memberRole);
+				return advisorScope !== undefined || roundsRow !== undefined || memberRole !== undefined;
+			case "remove":
+				if (memberRole) this.#removeMember(memberRole);
+				return memberRole !== undefined;
+			case "earlier":
+			case "later":
+				if (memberRole) this.#moveMember(memberRole, verb === "earlier" ? -1 : 1);
+				else if (roundsRow) this.#setRounds(verb === "earlier" ? 1 : 2);
+				return true;
+			case "unassign": {
+				const role = leadRole ?? memberRole;
+				if (role) this.#unassign(role);
+				return true;
+			}
+			case "round":
+				if (memberRole) this.#cycleMemberRound(memberRole);
+				return memberRole !== undefined;
+			case "rename": {
+				// A lead rename writes `modelTags[role].name` only: `adjudicator` is reserved as a roster
+				// id, and the durable role id — which `modelRoles` and every refusal remedy name — is never
+				// touched, exactly as for a reviewer row.
+				const role = leadRole ?? memberRole;
+				if (role) this.#openDisplayNameStrip(role);
+				else if (row.kind === "newCouncilMember") this.activateRow(row);
+				return true;
+			}
 		}
 	}
 
@@ -1092,17 +1122,21 @@ export class ModelHubFork {
 		if (role) this.#host.startAssign(role);
 	}
 
+	/** Why `name` cannot be a display name; undefined when it can (empty restores the role id). */
+	#displayNameError(name: string): string | undefined {
+		if (name.length === 0) return undefined;
+		if (name.length > COUNCIL_DISPLAY_NAME_MAX_LENGTH) return `At most ${COUNCIL_DISPLAY_NAME_MAX_LENGTH} characters`;
+		return COUNCIL_DISPLAY_NAME_PATTERN.test(name)
+			? undefined
+			: "Start with a letter; letters, digits, -, _ and single spaces";
+	}
+
 	/** Validate and commit the display name; invalid input keeps the strip open. */
 	#submitDisplayName(): void {
 		const strip = this.#strip;
 		if (strip?.kind !== "displayName") return;
 		const name = strip.input.getValue().trim();
-		if (
-			name.length > 0 &&
-			(name.length > COUNCIL_DISPLAY_NAME_MAX_LENGTH || !COUNCIL_DISPLAY_NAME_PATTERN.test(name))
-		) {
-			return;
-		}
+		if (this.#displayNameError(name) !== undefined) return;
 		this.#closeStrip();
 		this.#setDisplayName(strip.role, name.length > 0 ? name : undefined);
 	}
@@ -1170,9 +1204,19 @@ export class ModelHubFork {
 		return notice ? truncateToWidth(theme.fg(notice.tone, ` ${sanitizeInline(notice.text)}`), width) : undefined;
 	}
 
-	/** Roles-view status text while a Council row is selected. */
-	rolesStatusText(): string | undefined {
-		const row = this.#host.rows()[this.#host.roleIndex()]?.row;
+	/** {@link statusNotice} for native surfaces (picker subtitle, list status row): one sanitized, toned span. */
+	nativeStatusNotice(): TspSpan[] | undefined {
+		const notice = this.#statusNotice;
+		return notice ? [span(sanitizeInline(notice.text), notice.tone)] : undefined;
+	}
+
+	/** A pointer select of Roles row `index`: moving to another row clears the notice, as ↑/↓ do. */
+	noteRowSelect(index: number): void {
+		if (index !== this.#host.roleIndex()) this.#statusNotice = undefined;
+	}
+
+	/** Roles-view status text for a Council row, by default the selected one. */
+	rolesStatusText(row: CouncilRow | undefined = this.#host.rows()[this.#host.roleIndex()]?.row): string | undefined {
 		if (!row) return undefined;
 		if (row.kind === "councilNotice") {
 			return row.action === "moveToGlobal"
@@ -1180,9 +1224,7 @@ export class ModelHubFork {
 				: "Council roster — this row explains what to fix; it changes nothing";
 		}
 		if (row.kind === "councilLead") {
-			return row.role === "adjudicator"
-				? "Council adjudicator — assign a model to delegate judging, or clear it to adjudicate in this session"
-				: "Council planner — assign a model, or clear it to fall back to the slow role";
+			return "Council adjudicator — assign a model to delegate judging, or clear it to adjudicate in this session";
 		}
 		if (row.kind === "councilAdvisor")
 			return "Council advisors — an advisor watches that role's turns and is billed to it";
@@ -1218,6 +1260,261 @@ export class ModelHubFork {
 		}
 	}
 
+	// ── Native (TSP) ───────────────────────────────────────────────────────
+
+	/** The roster snapshot the native builders read (model-hub-native.fork.ts). */
+	#nativeView(roles: RoleAssignments, cycleOrder: readonly string[] = []): CouncilNativeView {
+		return {
+			roles,
+			cycleOrder,
+			rounds: this.#rounds,
+			rowsLocked: this.#rowsLocked,
+			members: this.#members,
+			label: role => this.#displayLabel(role, true),
+			memberRounds: member => councilMemberRounds(member, this.#rounds),
+			provenance: role => {
+				const assignment = roles[role];
+				if (!assignment || assignment.autoSelected) return undefined;
+				const source = this.#host.settings().getModelRoleSource(role);
+				return source === "default" ? undefined : source;
+			},
+			statusText: row => this.rolesStatusText(row),
+			sanitize: sanitizeInline,
+		};
+	}
+
+	/** Append the picker item of a Council row (`id` is its {@link councilRowKey}); header rows add none. */
+	pushPickerItem(
+		items: TspPickerItem[],
+		row: CouncilRow,
+		id: string,
+		roles: RoleAssignments,
+		cycleOrder: readonly string[],
+	): void {
+		const item = councilPickerItem(row, id, this.#nativeView(roles, cycleOrder));
+		if (item) items.push(item);
+	}
+
+	/**
+	 * One step of the hub's picker `order` walk. Council headers become their own group heads, the
+	 * separator above the section yields to the Council head, and the separator below it reopens
+	 * `Model fallback chains` through the hub's `open`. False leaves the row to the hub.
+	 */
+	pickerOrderRow(
+		index: number,
+		order: (string | TspPickerGroup)[],
+		open: (group: string, label: string) => void,
+	): boolean {
+		const rows = this.#host.rows();
+		const entry = rows[index];
+		if (entry?.kind === "separator") {
+			if (rows[index + 1]?.row?.kind === "sectionHeader") return true;
+			if (rows[index - 1]?.row === undefined) return false;
+			open("chains", "Model fallback chains");
+			return true;
+		}
+		const row = entry?.row;
+		if (!row) return false;
+		order.push(councilGroupHead(row, this.#nativeView({})) ?? councilRowKey(row));
+		return true;
+	}
+
+	/**
+	 * Correction to the hub's unfiltered picker `total`: the council roles it counts as generic roles
+	 * (with their fallback entries) are listed in the Council section instead, as one item per
+	 * selectable Council row.
+	 */
+	pickerTotalAdjust(visibleRoles: string[], chains: Readonly<Record<string, readonly string[]>>): number {
+		if (!this.#source) return 0;
+		const generic = new Set(this.genericRoles(visibleRoles));
+		let adjust = 0;
+		for (const role of visibleRoles) if (!generic.has(role)) adjust -= 1 + (chains[role]?.length ?? 0);
+		for (const { row } of this.#host.rows()) {
+			if (row && row.kind !== "sectionHeader" && row.kind !== "councilRoundHeader") adjust++;
+		}
+		return adjust;
+	}
+
+	/** Native preview of a Council row; `modelPreview` is the hub's model fact sheet. */
+	describePreview(
+		row: CouncilRow,
+		roles: RoleAssignments,
+		modelPreview: (model: Model) => readonly NativeChild[],
+	): NativeChild[] {
+		return councilPreview(row, this.#nativeView(roles), modelPreview);
+	}
+
+	/** A Council row of the non-picker native Roles list. */
+	describeListRow(row: CouncilRow, key: string, roles: RoleAssignments, cycleOrder: readonly string[]): NativeNode {
+		return councilListRow(row, key, this.#nativeView(roles, cycleOrder));
+	}
+
+	/**
+	 * Picker prop overrides for the Roles view: an open Council strip takes the strip, focus, and
+	 * action bar; otherwise a selected Council row swaps the role actions for its own.
+	 */
+	pickerProps(
+		entry: RolesRowLike | undefined,
+		hubStripOpen: boolean,
+		roles: RoleAssignments,
+	): Pick<TspPickerProps, "actions" | "strip" | "focus"> {
+		const strip = this.#strip;
+		if (strip) return { strip: this.#pickerStrip(strip), focus: "strip", actions: this.#stripActions(strip) };
+		const row = entry?.row;
+		if (!row || hubStripOpen) return {};
+		return { actions: [...councilRowActions(row, this.#nativeView(roles)), CLOSE_ACTION] };
+	}
+
+	#pickerStrip(strip: CouncilStrip): NonNullable<TspPickerProps["strip"]> {
+		if (strip.kind === "displayName") {
+			return {
+				label: [
+					span("Display name ", "muted"),
+					span(strip.input.getValue(), "mono"),
+					span("▏", "accent"),
+					span("  display name only; the role id never changes", "dim"),
+				],
+				items: [],
+			};
+		}
+		return {
+			label: [span("New reviewer", "muted"), span(" · round", "dim")],
+			items: strip.chips.map((chip, index) => ({ id: String(index), label: chip.label })),
+			selected: String(strip.index),
+		};
+	}
+
+	#stripActions(strip: CouncilStrip): TspPickerAction[] {
+		const cancel: TspPickerAction = { ...CLOSE_ACTION, label: "Cancel" };
+		if (strip.kind === "displayName") {
+			const error = this.#displayNameError(strip.input.getValue().trim());
+			return [
+				pickerAction(
+					"council:rename",
+					"Rename",
+					"enter",
+					error ? { primary: true, disabled: error } : { primary: true },
+				),
+				cancel,
+			];
+		}
+		return [pickerAction("council:stripApply", "Add reviewer", "enter", { primary: true }), cancel];
+	}
+
+	/**
+	 * Picker events while a Council strip is open: it owns the sheet as it owns the keyboard, so rows
+	 * and scopes stay put and `close` (Esc, backdrop) cancels the strip rather than the hub. False
+	 * when no Council strip is open.
+	 */
+	handleStripPickerEvent(event: PickerEvent): boolean {
+		const strip = this.#strip;
+		if (!strip) return false;
+		if (event.kind !== "action") return true;
+		switch (event.act) {
+			case CLOSE_ACTION.id:
+			case "cancel":
+				this.#closeStrip();
+				break;
+			case "council:rename":
+				this.#submitDisplayName();
+				break;
+			case "council:stripApply":
+				this.#activateRoundChip();
+				break;
+			case "strip":
+				this.selectStripChip(event.value ?? "");
+				break;
+		}
+		return true;
+	}
+
+	/** A Council action-bar button (`council:<verb>`) on the selected row, on the path of its key. */
+	runPickerAction(act: string): void {
+		const row = this.#host.rows()[this.#host.roleIndex()]?.row;
+		const verb = councilActionVerb(act);
+		if (row && verb) this.#runRowVerb(row, verb);
+	}
+
+	/** A role command that reached a Council row (a stale role action bar): only the shared verbs run. */
+	runRolesAction(action: string, row: CouncilRow): void {
+		const verb: CouncilRowVerb | undefined =
+			action === "pick"
+				? "activate"
+				: action === "clear"
+					? "unassign"
+					: action === "earlier" || action === "later"
+						? action
+						: undefined;
+		if (verb) this.#runRowVerb(row, verb);
+	}
+
+	/** Pick and apply a round chip by its index id (native strip click). */
+	selectStripChip(item: string): void {
+		const strip = this.#strip;
+		const index = Number(item);
+		if (strip?.kind !== "round" || !Number.isInteger(index) || !strip.chips[index]) return;
+		strip.index = index;
+		this.#activateRoundChip();
+	}
+
+	/** The open Council strip for the non-picker native footer. */
+	describeStrip(): NativeNode | undefined {
+		const strip = this.#strip;
+		if (!strip) return undefined;
+		if (strip.kind === "displayName") {
+			return node(
+				"row",
+				{ gap: "sm", align: "center" },
+				[
+					text([span("Display name:", "accent")]),
+					col([strip.input], { grow: 1 }),
+					text([span("(display name only; the role id never changes)", "dim")]),
+				],
+				"councilName",
+			);
+		}
+		return node(
+			"row",
+			{ gap: "sm", align: "center" },
+			[
+				text([span("new reviewer", "accent"), span(" · round →", "dim")]),
+				node(
+					"tabs",
+					{
+						items: strip.chips.map((chip, index) => ({ id: String(index), label: chip.label })),
+						active: String(strip.index),
+						actions: { click: "activate" },
+					},
+					undefined,
+					"councilStrip",
+				),
+			],
+			"councilChips",
+		);
+	}
+
+	/** Native footer hints while a Council strip is open. */
+	nativeStripHints(): NativeHint[] | undefined {
+		const strip = this.#strip;
+		if (!strip) return undefined;
+		const cancel = actionHint("tui.select.cancel", "cancel");
+		const hints: (NativeHint | undefined)[] =
+			strip.kind === "displayName"
+				? [{ keys: ["enter"], label: "rename" }, { keys: [], label: "empty restores the role id" }, cancel]
+				: [
+						{ keys: ["left", "right"], label: "choose round" },
+						{ keys: ["enter"], label: "name the reviewer" },
+						cancel,
+					];
+		return hints.filter((hint): hint is NativeHint => hint !== undefined);
+	}
+
+	/** Native footer hints for the selected Council row; undefined on any other row. */
+	nativeRowHints(): NativeHint[] | undefined {
+		const row = this.#host.rows()[this.#host.roleIndex()]?.row;
+		return row ? councilRowHints(row, this.#rowsLocked) : undefined;
+	}
+
 	// ── Rendering ──────────────────────────────────────────────────────────
 
 	#displayLabel(role: string, council: boolean): string {
@@ -1227,7 +1524,7 @@ export class ModelHubFork {
 		const modelTags = source?.modelTags ?? {};
 		// The Model Hub is the one Council surface that honours a configured `modelTags` name: it is
 		// where that name is authored. With no name and no built-in tag the row falls back to the same
-		// stable label every other Council surface shows — `Reviewer N`, `Planner`/`Adjudicator`, or a
+		// stable label every other Council surface shows — `Reviewer N`, `Adjudicator`, or a
 		// custom (possibly salvaged) id humanized from its own words. Redundant or conflicting
 		// "Reviewer <N>" custom display names are ignored so slot numbering stays honest.
 		if (

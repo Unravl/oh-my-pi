@@ -33,18 +33,6 @@ export const cfgCouncilRounds = register({
 	},
 });
 
-export const cfgCouncilAdvisorPlanner = register({
-	id: "council.advisor.planner",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tasks",
-		group: "Council",
-		label: "Advisor for Planner",
-		description: "Attach a live advisor to the council planner, clamped to its read-only tools.",
-	},
-});
-
 export const cfgCouncilAdvisorReviewers = register({
 	id: "council.advisor.reviewers",
 	type: "boolean",

@@ -4,7 +4,6 @@ import { getModelMatchPreferences, resolveCliModel } from "../../config/model-re
 import { councilRoleLabel } from "../../config/model-roles.fork";
 import {
 	COUNCIL_ADJUDICATOR_ROLE,
-	COUNCIL_PLANNER_ROLE,
 	type CouncilMemberSetting,
 	councilMemberRounds,
 	parseCouncilConfig,
@@ -12,6 +11,7 @@ import {
 } from "../../council/config";
 import { DEFAULT_COUNCIL_MEMBERS, DEFAULT_COUNCIL_ROUNDS } from "../../council/settings";
 import type { CouncilCoordinator, CouncilCoordinatorHost, CouncilRunOptions } from "../../council/coordinator";
+import { COUNCIL_DEMO_SCENARIOS, type CouncilDemoScenario } from "../../council/demo";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../../council/coordinator";
 import { type CouncilManifest, councilStateLabel, isCouncilTerminalState } from "../../council/state";
 import { councilCurrentRound } from "../../council/stats";
@@ -27,6 +27,7 @@ const COUNCIL_SUBCOMMANDS: Record<string, true> = {
 	cancel: true,
 	resume: true,
 	config: true,
+	demo: true,
 };
 
 type ParsedCouncilAction =
@@ -36,6 +37,7 @@ type ParsedCouncilAction =
 	| { kind: "cancel" }
 	| { kind: "resume"; runId?: string }
 	| { kind: "config" }
+	| { kind: "demo"; scenario: CouncilDemoScenario }
 	| { kind: "error"; message: string };
 
 export interface CouncilCommandDependencies {
@@ -83,6 +85,13 @@ export function parseCouncilCommandArgs(rawArgs: string): ParsedCouncilAction {
 			return trailing ? { kind: "error", message: `Usage: /council cancel${ESCAPE_HINT}` } : { kind: "cancel" };
 		case "config":
 			return trailing ? { kind: "error", message: `Usage: /council config${ESCAPE_HINT}` } : { kind: "config" };
+		case "demo": {
+			if (!trailing) return { kind: "demo", scenario: "run" };
+			const scenario = COUNCIL_DEMO_SCENARIOS.find(candidate => candidate === trailing.toLowerCase());
+			return scenario
+				? { kind: "demo", scenario }
+				: { kind: "error", message: `Usage: /council demo [${COUNCIL_DEMO_SCENARIOS.join("|")}]${ESCAPE_HINT}` };
+		}
 		case "resume": {
 			if (!trailing) return { kind: "resume" };
 			if (/\s/.test(trailing)) return { kind: "error", message: `Usage: /council resume [run-id]${ESCAPE_HINT}` };
@@ -200,6 +209,7 @@ async function runAndHold(
 			onKickoff: async preview => {
 				if (ownsSession()) await runtime.output(formatCouncilKickoff(preview));
 			},
+			conversationalPlanning: runtime.councilConversational === true,
 		});
 		if (!ownsSession()) return;
 		if (kind === "resume" && (manifest.state === "completed" || manifest.state === "completed-degraded")) {
@@ -293,18 +303,13 @@ async function formatIdleCouncilStatus(runtime: SlashCommandRuntime): Promise<st
 				return `${councilRoleLabel(member.role)}=${described.text}${suffix}`;
 			}),
 		);
-		const plannerResolution = resolveCouncilMemberSelector(runtime.settings, COUNCIL_PLANNER_ROLE);
-		const planner =
-			plannerResolution.kind === "resolved"
-				? (await describeCouncilRole(runtime, COUNCIL_PLANNER_ROLE, sessionId)).text
-				: "slow model role";
 		const adjudicatorResolution = resolveCouncilMemberSelector(runtime.settings, COUNCIL_ADJUDICATOR_ROLE);
 		const adjudicator =
 			adjudicatorResolution.kind === "resolved"
 				? `${(await describeCouncilRole(runtime, COUNCIL_ADJUDICATOR_ROLE, sessionId)).text} (delegated)`
 				: "main session (in-session adjudication)";
 		const enabled = config.members.filter(member => member.enabled).length;
-		return `No active council run. planner=${planner}, adjudicator=${adjudicator}; ${enabled} role${enabled === 1 ? "" : "s"} enabled (${roster.join(", ")}); ${config.rounds} round(s) per run.${
+		return `No active council run. planner=main session, adjudicator=${adjudicator}; ${enabled} role${enabled === 1 ? "" : "s"} enabled (${roster.join(", ")}); ${config.rounds} round(s) per run.${
 			rosterIncomplete ? " Fix the roster with /council config." : ""
 		}`;
 	} catch (error) {
@@ -336,24 +341,17 @@ async function formatCouncilConfigGuidance(runtime: SlashCommandRuntime): Promis
 		// and writing one out would silently narrow a roster that is currently unrestricted.
 		if (member.round !== undefined) yaml.push(`      round: ${member.round}`);
 	}
-	yaml.push(
-		`  rounds: ${rounds}`,
-		"  advisor:",
-		"    planner: false",
-		"    reviewers: false",
-		"    adjudicator: false",
-		"modelRoles:",
-	);
+	yaml.push(`  rounds: ${rounds}`, "  advisor:", "    reviewers: false", "    adjudicator: false", "modelRoles:");
 	for (const member of members) {
 		if (!member.enabled) continue;
 		yaml.push(`  ${member.role}: provider/model`);
 	}
-	yaml.push(`  ${COUNCIL_PLANNER_ROLE}: provider/model`, `  ${COUNCIL_ADJUDICATOR_ROLE}: provider/model`);
+	yaml.push(`  ${COUNCIL_ADJUDICATOR_ROLE}: provider/model`);
 	return [
 		await formatIdleCouncilStatus(runtime),
 		`Council configuration is TUI-only in the Model Hub; edit ${runtime.settings.getGlobalConfigPath()} directly instead:`,
 		yaml.join("\n"),
-		`Each member's optional \`round\` pins it to that review round; omit it to run in every configured round. An unassigned \`${COUNCIL_PLANNER_ROLE}\` role falls back to the \`slow\` model role, and an unassigned \`${COUNCIL_ADJUDICATOR_ROLE}\` role keeps adjudication in your main session.`,
+		`Each member's optional \`round\` pins it to that review round; omit it to run in every configured round. The planner is always your main session, and an unassigned \`${COUNCIL_ADJUDICATOR_ROLE}\` role keeps adjudication there too.`,
 		"Each `council.advisor.*` flag attaches a live advisor (the `advisor` model role) to that role's turns; its tools are clamped to the council child's read-only allowlist and its spend is billed to that role.",
 	].join("\n");
 }
@@ -374,6 +372,14 @@ export async function handleCouncilCommand(
 			await runtime.openCouncilConfig();
 		} else {
 			await runtime.output(await formatCouncilConfigGuidance(runtime));
+		}
+		return commandConsumed();
+	}
+	if (action.kind === "demo") {
+		if (runtime.playCouncilDemo) {
+			await runtime.playCouncilDemo(action.scenario);
+		} else {
+			await runtime.output("Council demo is TUI-only.");
 		}
 		return commandConsumed();
 	}

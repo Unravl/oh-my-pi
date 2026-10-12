@@ -44,9 +44,12 @@ import type {
 	CouncilPaneRowStatus,
 	CouncilPaneSnapshot,
 } from "../components/council-pane";
-import { renderCouncilStatsHeader } from "../components/council-stats";
+import { describeCouncilStats, renderCouncilStatsHeader } from "../components/council-stats";
+import { withNativePlanReviewHeader } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay.fork";
 import { SPINNER_ADVANCE_MS } from "@oh-my-pi/pi-tui/components/loader";
 import { CouncilTranscriptMirror, type CouncilTranscriptMirrorContext } from "./council-transcript-mirror";
+import { CouncilDemo } from "./council-demo";
+import type { CouncilDemoScenario } from "../../council/demo";
 
 interface CouncilControllerContext extends CouncilTranscriptMirrorContext {
 	session: AgentSession;
@@ -176,10 +179,10 @@ interface CouncilRowUsageParts {
  * replacing it.
  *
  * Whether a source may be summed depends on the order the coordinator uses, which differs by role:
- * the planner and both adjudicator modes drop the live row *before* charging the durable bucket
- * (`#stopMainTelemetry` and `#clearAdjudicatorTelemetry` precede the charge), so live and durable
- * are disjoint and summing them is exact. A member is charged first and dropped after, so its two
- * sources overlap for one round; the reviewer path never sums them for the same round.
+ * the planner and both adjudicator modes drop the live row no later than the synchronous step that
+ * charges the durable bucket, so live and durable are disjoint and summing them is exact. A member
+ * is charged first and dropped after, so its two sources overlap for one round; the reviewer path
+ * never sums them for the same round.
  *
  * All parts absent yields an empty triple, which keeps a queued row's cell blank rather than
  * printing `0 req · 0 tok · $0`.
@@ -200,10 +203,13 @@ function mergeRowUsage(parts: readonly (CouncilRowUsageParts | undefined)[]): Co
 	return present ? { requests, tokens, cost } : {};
 }
 
+/** Shown on the planner row while a Main planning turn has ended without a draft. */
+const COUNCIL_MAIN_PLANNER_WAITING_HINT = "Reply to the planner in chat; Council continues once it submits its draft.";
+
 /** Convert the durable manifest plus bounded live telemetry into an immutable pane projection. */
 export function projectCouncilPaneSnapshot(
 	snapshot: CouncilCoordinatorSnapshot,
-	options: { adjudicatorAdvisor?: boolean } = {},
+	options: { mainAdvisor?: boolean } = {},
 ): CouncilPaneSnapshot {
 	const manifest = snapshot.manifest;
 	const round = currentRound(manifest);
@@ -213,12 +219,24 @@ export function projectCouncilPaneSnapshot(
 	const adjudicatorState =
 		manifest.state === "awaiting-main" ? "waiting" : paneRowStatus(adjudicatorRowStatus(manifest));
 	const delegated = manifest.adjudicator.mode === "delegated";
-	// The planner files its telemetry under reserved out-of-band coordinates, so its row is filled from
-	// live progress exactly like a member row. Without this the Planner row showed no activity at all.
+	// A manifest without `mode` predates Main planning and was drafted by a planner subagent.
+	const mainPlanner = manifest.planner.mode === "main";
+	// Planner spend — Main's planning turns, or a legacy planner child — is filed under reserved
+	// out-of-band coordinates, so its row is filled from live progress exactly like a member row.
 	const plannerLive = snapshot.members.find(
 		progress =>
 			progress.round === COUNCIL_PLANNER_PROGRESS_ROUND && progress.order === COUNCIL_PLANNER_PROGRESS_ORDER,
 	);
+	// While Main plans, the run is live but idle between turns whenever Main has handed the
+	// conversation back to the user; the row says so instead of claiming work is under way.
+	const planning = snapshot.mainPlanning;
+	const plannerStatus: CouncilPaneRowStatus = planning
+		? planning.streaming
+			? "running"
+			: "waiting"
+		: plannerLive && plannerState === "running"
+			? liveMemberStatus(plannerLive)
+			: plannerState;
 	// In `main` mode the adjudicator is not a child agent, so its spend is sampled by the coordinator
 	// from the same message slice it bills at turn end; in `delegated` mode the child's own progress
 	// events land under the same reserved order.
@@ -270,6 +288,8 @@ export function projectCouncilPaneSnapshot(
 			recentOutput: live?.recentOutput,
 			...usage,
 			error: record?.failureReason ?? live?.retryState?.errorMessage,
+			// The live child, else the newest durable attempt so a settled reviewer stays inspectable.
+			agentId: live?.agentId ?? record?.agentIds?.at(-1),
 		});
 	}
 
@@ -281,10 +301,12 @@ export function projectCouncilPaneSnapshot(
 			label: "Planner",
 			model: manifest.planner.resolvedModel,
 			effort: manifest.planner.effort,
-			advisor: manifest.planner.advisor,
-			status: plannerLive && plannerState === "running" ? liveMemberStatus(plannerLive) : plannerState,
-			attempts: plannerState === "queued" ? 0 : Math.max(1, plannerLive?.attempt ?? 0),
-			lastIntent: plannerLive?.lastIntent,
+			// A main-session planner follows the live session advisor, which only the caller can
+			// observe; a legacy planner child's advisor is durable.
+			advisor: mainPlanner ? options.mainAdvisor === true : manifest.planner.advisor,
+			status: plannerStatus,
+			attempts: plannerStatus === "queued" ? 0 : Math.max(1, plannerLive?.attempt ?? 0),
+			lastIntent: plannerStatus === "waiting" ? COUNCIL_MAIN_PLANNER_WAITING_HINT : plannerLive?.lastIntent,
 			currentTool: plannerLive?.currentTool,
 			currentToolArgs: plannerLive?.currentToolArgs,
 			recentOutput: plannerLive?.recentOutput,
@@ -293,6 +315,8 @@ export function projectCouncilPaneSnapshot(
 				manifest.failure && isPlannerFailurePhase(manifest.failure.phase)
 					? manifest.failure.reason
 					: plannerLive?.retryState?.errorMessage,
+			// Main plans in-session; only a legacy planner child has a transcript of its own.
+			agentId: mainPlanner ? undefined : (plannerLive?.agentId ?? manifest.planner.agentIds?.at(-1)),
 		},
 		...reviewers,
 		{
@@ -302,7 +326,7 @@ export function projectCouncilPaneSnapshot(
 			effort: manifest.adjudicator.effort,
 			// A delegated adjudicator's advisor is durable; a main-mode one follows the live session,
 			// which only the caller can observe.
-			advisor: delegated ? manifest.adjudicator.advisor : options.adjudicatorAdvisor === true,
+			advisor: delegated ? manifest.adjudicator.advisor : options.mainAdvisor === true,
 			// A delegated adjudicator reports through its own child progress, so its live status wins
 			// over the run-state derivation the in-session path depends on.
 			status: delegated && adjudicatorLive ? liveMemberStatus(adjudicatorLive) : adjudicatorState,
@@ -322,6 +346,8 @@ export function projectCouncilPaneSnapshot(
 			...mergeRowUsage([manifest.adjudicatorUsage, adjudicatorLive]),
 			error:
 				manifest.failure && !isPlannerFailurePhase(manifest.failure.phase) ? manifest.failure.reason : undefined,
+			// A main-mode adjudicator is Main itself; a delegated one is an inspect-only child.
+			agentId: delegated ? (adjudicatorLive?.agentId ?? manifest.adjudicator.agentIds?.at(-1)) : undefined,
 		},
 	];
 
@@ -372,6 +398,8 @@ export class CouncilController {
 	/** Run ids whose resume hint has already been surfaced, so it is said once per run. */
 	readonly #resumeHinted = new Set<string>();
 	#approvalInFlight = false;
+	/** `/council demo` playback; never touches the coordinator, the session, or the disk. */
+	readonly #demo: CouncilDemo;
 
 	constructor(ctx: CouncilControllerContext, dependencies: CouncilControllerDependencies = {}) {
 		this.#ctx = ctx;
@@ -380,6 +408,40 @@ export class CouncilController {
 		// live context directly rather than a copy: `toolOutputExpanded` and thinking visibility are
 		// getters that must stay current across Ctrl+O / Ctrl+T while a child streams.
 		this.#mirror = new CouncilTranscriptMirror(ctx);
+		this.#demo = new CouncilDemo(ctx, {
+			renderPane: snapshot => {
+				// Straight to the pane: the demo must never reach `updatePane`'s plan-approval trigger,
+				// the transcript mirror, or the observed-run bookkeeping.
+				this.#ctx.councilPane.update(
+					snapshot ? projectCouncilPaneSnapshot(snapshot, { mainAdvisor: this.#mainAdvisorActive() }) : undefined,
+				);
+				this.#syncTicker();
+			},
+			mainAdvisor: () => this.#mainAdvisorActive(),
+		});
+	}
+
+	/**
+	 * `/council demo <scenario>`. Pane scenarios refuse while a real run is live, so the demo can
+	 * never hide or impersonate one; `stop` ends whatever demo is playing.
+	 */
+	playDemo(scenario: CouncilDemoScenario): void {
+		if (this.#disposed) return;
+		if (scenario === "stop") {
+			this.#ctx.showStatus(this.#demo.stop() ? "Council demo stopped." : "No council demo is playing.");
+			return;
+		}
+		const realRunLive = this.#realCouncilActive() || this.#coordinator?.setupInFlight === true;
+		if ((scenario === "run" || scenario === "still") && realRunLive) {
+			this.#ctx.showStatus("Council demo unavailable while a council run is active.");
+			return;
+		}
+		this.#demo.play(scenario);
+	}
+
+	/** Pane / summary transcript click: a demo child only explains itself; `false` for a real agent. */
+	openDemoAgent(agentId: string): boolean {
+		return this.#demo.openAgent(agentId);
 	}
 
 	attach(): void {
@@ -394,6 +456,7 @@ export class CouncilController {
 
 	rebindForSession(): void {
 		if (this.#disposed) return;
+		this.#demo.stop();
 		const sessionId = this.#ctx.sessionManager.getSessionId();
 		if (this.#boundSessionId === sessionId && this.#unsubscribe) return;
 
@@ -484,6 +547,7 @@ export class CouncilController {
 
 	dispose(): void {
 		if (this.#disposed) return;
+		this.#demo.stop();
 		this.#disposed = true;
 		this.#bindingGeneration++;
 		const boundSessionId = this.#boundSessionId;
@@ -514,6 +578,10 @@ export class CouncilController {
 	}
 
 	hasActiveCouncil(): boolean {
+		return this.#demo.paneActive || this.#realCouncilActive();
+	}
+
+	#realCouncilActive(): boolean {
 		if (this.#coordinator?.executionInFlight) return true;
 		const manifest = this.#snapshot?.manifest;
 		return manifest !== undefined && !isCouncilTerminalState(manifest.state);
@@ -524,6 +592,8 @@ export class CouncilController {
 	}
 
 	cancelCouncilRun(): boolean {
+		// A pane demo owns Esc and the native Cancel button; the real coordinator is never touched.
+		if (this.#demo.paneActive) return this.#demo.cancel();
 		const coordinator = this.#coordinator;
 		if (!this.hasActiveCouncil() || this.#cancelPromise || !coordinator) return false;
 		const generation = this.#bindingGeneration;
@@ -550,6 +620,7 @@ export class CouncilController {
 	 * Reuses an in-flight UI cancellation so transitions have one bounded wait.
 	 */
 	async quiesceForSessionTransition(): Promise<void> {
+		this.#demo.stop();
 		if (this.#cancelPromise) {
 			await this.#cancelPromise;
 			return;
@@ -568,6 +639,14 @@ export class CouncilController {
 
 	updatePane(snapshot: CouncilCoordinatorSnapshot): void {
 		if (this.#disposed) return;
+		if (this.#demo.paneActive) {
+			// A settled run re-hydrating must not wipe the demo off the pane; a live one wins over it.
+			if (isCouncilTerminalState(snapshot.manifest.state) && !this.#coordinator?.executionInFlight) {
+				this.#snapshot = snapshot;
+				return;
+			}
+			this.#demo.stop();
+		}
 		const previous = this.#snapshot;
 		this.#snapshot = snapshot;
 		const manifest = snapshot.manifest;
@@ -575,9 +654,7 @@ export class CouncilController {
 		if (terminal) this.#cancelRequested = false;
 		if (!terminal) this.#observedActive.add(manifest.runId);
 		// Live session state, not manifest state: the operator can toggle the advisor mid-run.
-		this.#ctx.councilPane.update(
-			projectCouncilPaneSnapshot(snapshot, { adjudicatorAdvisor: this.#adjudicatorAdvisorActive() }),
-		);
+		this.#ctx.councilPane.update(projectCouncilPaneSnapshot(snapshot, { mainAdvisor: this.#mainAdvisorActive() }));
 		this.#mirror.sync(snapshot);
 		this.#syncTicker();
 		if (!terminal) return;
@@ -593,10 +670,10 @@ export class CouncilController {
 	}
 
 	/**
-	 * Whether a live advisor watches Main's turns, so the adjudicator row can say so. Guarded:
-	 * headless and unit sessions may not mount the advisor runtime at all.
+	 * Whether a live advisor watches Main's turns, so the Main-run planner and adjudicator rows can
+	 * say so. Guarded: headless and unit sessions may not mount the advisor runtime at all.
 	 */
-	#adjudicatorAdvisorActive(): boolean {
+	#mainAdvisorActive(): boolean {
 		try {
 			return this.#ctx.session.isAdvisorActive();
 		} catch {
@@ -693,12 +770,14 @@ export class CouncilController {
 			// showing a findings-only table.
 			const load = await loadCouncilAdjudications(createCouncilStorage(toolSession), manifest);
 			if (!this.#stillBound(generation, sessionId, coordinator)) return;
-			header = renderCouncilStatsHeader(
-				summarizeCouncilRun(manifest, load.adjudications, {
-					adjudicationsUnreadable: load.unreadable,
-					adjudicatorAdvisor: this.#adjudicatorAdvisorActive(),
-				}),
-				Math.max(40, this.#ctx.ui.terminal.columns || 80),
+			const stats = summarizeCouncilRun(manifest, load.adjudications, {
+				adjudicationsUnreadable: load.unreadable,
+				mainAdvisor: this.#mainAdvisorActive(),
+			});
+			// The ANSI rows stay the overlay's header; a native surface draws the registered stats node.
+			header = withNativePlanReviewHeader(
+				renderCouncilStatsHeader(stats, Math.max(40, this.#ctx.ui.terminal.columns || 80)),
+				describeCouncilStats(stats),
 			);
 		} catch (error) {
 			logger.debug("Council stats header unavailable", {

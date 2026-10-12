@@ -2494,6 +2494,7 @@ export class SelectorController {
 			if (options?.armCloseTap) hub.armCloseTap();
 			menu = this.#claimMenu("agent-hub");
 			this.#mountMenu(menu, hub, () => this.#showFullscreenMenu(hub));
+			if (options?.openAgentId) hub.openChat(options.openAgentId); // FORK(council)
 		};
 
 		if (options?.requireContent && hub.isEmpty) {

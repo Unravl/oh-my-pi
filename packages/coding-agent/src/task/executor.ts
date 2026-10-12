@@ -108,6 +108,8 @@ import {
 	forkSubagentSessionOptions,
 	resolvePinnableModelOverride,
 	restrictedChildAdvisorOverrides,
+	persistedSubagentAdvisor,
+	subagentAdvisorOverride,
 } from "./executor.fork";
 import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
@@ -3942,7 +3944,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	// `modelRoles.advisor`. The expanded pattern is also what the session
 	// contract persists, so cold revival under root settings reuses it.
 	const advisorSelection = resolveAgentAdvisorSelection({
-		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
+		settingsOverride: subagentAdvisorOverride(settings) ?? cfgTaskAgentAdvisor.get(settings)[agent.name], // FORK(loadout)
 		agentAdvisor: agent.advisor,
 	});
 	const advisorRolePattern = advisorSelection?.model
@@ -4543,7 +4545,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
-				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
+				advisor: persistedSubagentAdvisor(options, advisorSelection, settings), // FORK(loadout)
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,

@@ -26,8 +26,8 @@ export type CouncilRunEventKind = "kickoff" | "round-start" | "round-settle" | "
 export const COUNCIL_PLANNER_PROGRESS_ROUND = 0;
 
 /**
- * Reserved live-progress order for planner telemetry. Roster orders are non-negative counts, so a
- * negative sentinel can never collide with a member slot.
+ * Reserved live-progress order for the Main planning phase's live row. Roster orders are
+ * non-negative counts, so a negative sentinel can never collide with a member slot.
  */
 export const COUNCIL_PLANNER_PROGRESS_ORDER = -1;
 

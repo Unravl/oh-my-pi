@@ -5,12 +5,13 @@
  * - council: raw-layer inspection and project-setting provenance/removal for the
  *   council roster (`council.members`) and model-hub diagnostics.
  * - image-describe: `images.describeForTextModels` → `images.describeMode` migration.
+ * - loadout: per-instance write guard that lets an active session loadout freeze settings.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { IMAGE_DESCRIBE_MODES } from "../utils/image-describe-mode";
-import { lookup as lookupSetting } from "./registry";
+import { type AnySetting, lookup as lookupSetting } from "./registry";
 import type { RawSettings } from "./settings";
 
 export type RawSettingLayer = "effective" | "global" | "project";
@@ -136,4 +137,54 @@ export function migrateImageDescribeMode(raw: RawSettings): void {
 	delete target.describeForTextModels;
 	delete raw["images.describeForTextModels"];
 	delete raw["images.describeMode"];
+}
+
+/** FORK(loadout): per-instance write guard; a method returning true has fully handled the write. */
+export interface SettingsWriteGuard {
+	write(setting: AnySetting, value: unknown, layer: "global" | "override"): boolean;
+	unset(setting: AnySetting): boolean;
+	clearOverride(setting: AnySetting): boolean;
+	modelRole(role: string, modelId: string | undefined): boolean;
+	modelRoleOverrides(roles: Readonly<Record<string, string | undefined>>): boolean;
+	runtimeRoleUpdate(role: string, modelId: string | undefined): boolean;
+}
+
+const settingsWriteGuards = new WeakMap<object, SettingsWriteGuard>();
+
+/** Install (or, with `undefined`, remove) the write guard of one settings instance. */
+export function setSettingsWriteGuard(settings: object, guard: SettingsWriteGuard | undefined): void {
+	if (guard) settingsWriteGuards.set(settings, guard);
+	else settingsWriteGuards.delete(settings);
+}
+
+export function guardSettingsWrite(
+	settings: object,
+	setting: AnySetting,
+	value: unknown,
+	layer: "global" | "override",
+): boolean {
+	return settingsWriteGuards.get(settings)?.write(setting, value, layer) ?? false;
+}
+
+export function guardSettingsUnset(settings: object, setting: AnySetting): boolean {
+	return settingsWriteGuards.get(settings)?.unset(setting) ?? false;
+}
+
+export function guardSettingsClearOverride(settings: object, setting: AnySetting): boolean {
+	return settingsWriteGuards.get(settings)?.clearOverride(setting) ?? false;
+}
+
+export function guardModelRoleWrite(settings: object, role: string, modelId: string | undefined): boolean {
+	return settingsWriteGuards.get(settings)?.modelRole(role, modelId) ?? false;
+}
+
+export function guardModelRoleOverrides(
+	settings: object,
+	roles: Readonly<Record<string, string | undefined>>,
+): boolean {
+	return settingsWriteGuards.get(settings)?.modelRoleOverrides(roles) ?? false;
+}
+
+export function guardRuntimeRoleUpdate(settings: object, role: string, modelId: string | undefined): boolean {
+	return settingsWriteGuards.get(settings)?.runtimeRoleUpdate(role, modelId) ?? false;
 }

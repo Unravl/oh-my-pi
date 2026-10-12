@@ -1,7 +1,18 @@
 import { visibleWidth } from "@oh-my-pi/pi-tui";
-import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
+import { col, compact, keyed, node, row, span, text } from "@oh-my-pi/pi-tui/native/describe";
+import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspTableColumn, TspText } from "@oh-my-pi/pi-wire";
 import { type CouncilRunState, type CouncilUsage, councilStateBadgeLabel } from "../../council/state";
 import type { CouncilDispositionTally, CouncilRoleStats, CouncilRunStats } from "../../council/stats";
+import {
+	COUNCIL_NATIVE_ROLE,
+	councilAgentStatus,
+	councilEffortToken,
+	councilRoleBadges,
+	councilStateBadge,
+	councilUsageText,
+} from "./council-native";
 import { formatElapsedClock } from "@oh-my-pi/pi-tui/chrome/format.fork";
 import { ADVISOR_MARKER } from "@oh-my-pi/pi-tui/render/render-utils.fork";
 import {
@@ -110,9 +121,9 @@ function outcomeSegments(role: CouncilRoleStats): string[] {
 
 /**
  * A reviewer's relaunch count, and only when one of them actually retried. The planner's and
- * Adjudicator's launch counts were byte-for-byte the request count in the very next cell — the
- * planner is single-shot and Main's "turns" *are* its requests — so the column now carries the one
- * number the spend cell cannot express.
+ * Adjudicator's launch counts were byte-for-byte the request count in the very next cell — a
+ * main-session role's "turns" *are* its requests — so the column now carries the one number the
+ * spend cell cannot express.
  */
 function attemptLabel(role: CouncilRoleStats): string {
 	if (role.kind !== "reviewer") return "";
@@ -175,15 +186,21 @@ interface GroupedCouncilRole {
 	heading?: string;
 }
 
+/** A run of roles drawn together; `heading` names the rounds a reviewer group serves. */
+interface CouncilRoleSegment {
+	heading?: string;
+	roles: CouncilRoleStats[];
+}
+
 /**
  * Reviewers reordered into round groups, each group introduced by a heading. A reviewer serving
  * several rounds forms its own group instead of being listed under each, so every role still
  * appears exactly once and no spend or grade is counted twice. A roster whose reviewers all serve
  * the same rounds has nothing to separate and renders ungrouped, which is the default shape.
  * Non-reviewer roles keep their positions around the reviewer block: planner above, adjudicator
- * below.
+ * below. Unheaded segments carry the roles around the groups; empty ones are dropped.
  */
-function groupRolesByRound(roles: readonly CouncilRoleStats[]): GroupedCouncilRole[] {
+function segmentRolesByRound(roles: readonly CouncilRoleStats[]): CouncilRoleSegment[] {
 	// A persisted `details.stats` reaches this renderer before hydration replaces it, and only its
 	// top-level shape is validated, so `rounds` is arbitrary JSON here. Every round is normalized to
 	// a positive integer before it can reach a heading: `count` rejects non-finite values, strings
@@ -195,7 +212,7 @@ function groupRolesByRound(roles: readonly CouncilRoleStats[]): GroupedCouncilRo
 			.join(",");
 	const reviewers = roles.filter(role => role.kind === "reviewer");
 	const keys = [...new Set(reviewers.map(keyOf))].filter(key => key.length > 0);
-	if (keys.length <= 1) return roles.map(role => ({ role }));
+	if (keys.length <= 1) return roles.length > 0 ? [{ roles: [...roles] }] : [];
 	// First round served orders the groups; a multi-round group sorts after the single round it
 	// opens with, so `Round 1` precedes `Rounds 1,2`.
 	keys.sort((left, right) => {
@@ -210,22 +227,27 @@ function groupRolesByRound(roles: readonly CouncilRoleStats[]): GroupedCouncilRo
 		firstReviewer = Math.min(firstReviewer, index);
 		lastReviewer = index;
 	}
-	const grouped: GroupedCouncilRole[] = roles.slice(0, firstReviewer).map(role => ({ role }));
 	// A reviewer with no recorded rounds cannot be placed in a group, so it leads the block
 	// unheaded rather than inventing a round for it.
-	for (const role of reviewers) if (keyOf(role).length === 0) grouped.push({ role });
+	const segments: CouncilRoleSegment[] = [
+		{ roles: [...roles.slice(0, firstReviewer), ...reviewers.filter(role => keyOf(role).length === 0)] },
+	];
 	for (const key of keys) {
 		const rounds = key.split(",");
 		const heading = rounds.length === 1 ? `Round ${rounds[0]}` : `Rounds ${rounds.join(", ")}`;
-		let opensGroup = true;
-		for (const role of reviewers) {
-			if (keyOf(role) !== key) continue;
-			grouped.push(opensGroup ? { role, heading } : { role });
-			opensGroup = false;
-		}
+		segments.push({ heading, roles: reviewers.filter(role => keyOf(role) === key) });
 	}
-	grouped.push(...roles.slice(lastReviewer + 1).map(role => ({ role })));
-	return grouped;
+	segments.push({ roles: roles.slice(lastReviewer + 1) });
+	return segments.filter(segment => segment.roles.length > 0);
+}
+
+/** {@link segmentRolesByRound} flattened for the ANSI table: the heading rides its group's first role. */
+function groupRolesByRound(roles: readonly CouncilRoleStats[]): GroupedCouncilRole[] {
+	return segmentRolesByRound(roles).flatMap(segment =>
+		segment.roles.map((role, index) =>
+			segment.heading !== undefined && index === 0 ? { role, heading: segment.heading } : { role },
+		),
+	);
 }
 
 /** Group divider: a short rule then the label, dim, so a boundary reads without outranking rows. */
@@ -342,4 +364,213 @@ export function renderCouncilStatsHeader(stats: CouncilRunStats, width: number):
 	}
 
 	return rows;
+}
+
+// ─── Native (TSP) projection ────────────────────────────────────────────────
+
+/** Theme token per grade, the native twin of {@link gradeColor}. */
+function gradeToken(grade: string): string {
+	switch (grade) {
+		case "S":
+			return "success";
+		case "A":
+			return "accent";
+		case "B":
+			return "muted";
+		case "C":
+		case "D":
+			return "warning";
+		default:
+			return "error";
+	}
+}
+
+/** Short status word and span token per `agent` status bucket, so the column stays narrow. */
+function statusCell(status: string): TspSpan {
+	switch (councilAgentStatus(status)) {
+		case "done":
+			return span("done", "success");
+		case "failed":
+			return span("failed", "error");
+		case "aborted":
+			return span("stopped", "warning");
+		case "running":
+			return span("running", "accent");
+		case "idle":
+			return span("waiting", "muted");
+		default:
+			return span("queued", "muted");
+	}
+}
+
+/**
+ * One warning line: whitespace collapsed (a provider error is often a multi-line JSON blob), clamped
+ * to two lines, the full text as its tooltip. Shared with the summary card.
+ */
+export function describeCouncilWarning(warning: string, key: string): NativeNode | undefined {
+	const full = sanitizeText(warning).replace(/\s+/g, " ").trim();
+	if (full.length === 0) return undefined;
+	const shown = shortenEmbeddedPaths(full);
+	return node(
+		"text",
+		{
+			spans: [span("! ", "warning strong"), span(shown, "warning")],
+			wrap: "word",
+			lines: 2,
+			truncate: "end",
+			title: shown.length > 2_000 ? `${shown.slice(0, 1_999)}…` : shown,
+		},
+		undefined,
+		key,
+	);
+}
+
+/** A manifest-sourced string, sanitized and bounded; the terminal truncates to the cell itself. */
+function nativeCell(value: unknown, max: number): string {
+	return typeof value === "string" ? sanitizedCell(value, max) : "";
+}
+
+/** Native outcome segments: the accepted fraction, then each non-zero disposition, toned. */
+function outcomeSpans(role: CouncilRoleStats): TspSpan[] {
+	if (role.kind !== "reviewer") return [];
+	const findings = count(role.findings);
+	if (findings === 0) return [];
+	const accepted = count(role.dispositions?.accepted ?? 0);
+	const spans = [
+		span(`${formatNumber(accepted)}/${formatNumber(findings)} Accepted`, accepted > 0 ? "success" : "muted"),
+	];
+	for (const [disposition, label] of DISPOSITION_LABELS) {
+		const tallied = count(role.dispositions?.[disposition] ?? 0);
+		if (tallied === 0) continue;
+		spans.push(span(" · ", "dim"), span(`${formatNumber(tallied)} ${label}`, DISPOSITION_TOKENS[disposition]));
+	}
+	return spans;
+}
+
+const DISPOSITION_TOKENS: Record<keyof CouncilDispositionTally, string> = {
+	accepted: "success",
+	"accepted with modification": "accent",
+	rejected: "error",
+	duplicate: "muted",
+	unactionable: "warning",
+};
+
+function roleSpans(role: CouncilRoleStats): TspSpan[] {
+	const spans = [span(nativeCell(role.label, TRUNCATE_LENGTHS.TITLE) || role.kind, "strong")];
+	// Persisted stats are only shape-checked at the top level: normalize rounds before they are joined.
+	const rounds = (Array.isArray(role.rounds) ? role.rounds : []).map(round => count(round)).filter(round => round > 0);
+	for (const badge of councilRoleBadges({ advisor: role.advisor === true, rounds }) ?? []) {
+		spans.push(span(" "), span(badge.text, badge.tone === "accent" ? "accent" : "dim"));
+	}
+	return spans;
+}
+
+function roleRow(
+	role: CouncilRoleStats,
+	index: number,
+	showAttempts: boolean,
+): { id: string; cells: Record<string, TspText> } {
+	const grade = role.grade ? nativeCell(role.grade, 2) : "";
+	const status = typeof role.status === "string" ? statusCell(role.status) : undefined;
+	const effort = nativeCell(role.effort ?? "default", TRUNCATE_LENGTHS.TITLE) || "default";
+	const spend = councilUsageText(role.usage);
+	const outcome = outcomeSpans(role);
+	const attempts = showAttempts ? attemptLabel(role) : "";
+	const cells: Record<string, TspText> = {
+		grade: grade ? [span(grade, `strong ${gradeToken(grade)}`)] : "",
+		status: status ? [status] : "",
+		role: roleSpans(role),
+		model: [span(nativeCell(role.model, 200) || "unknown model", "mono")],
+		effort: [span(effort, councilEffortToken(effort) ?? "muted")],
+		attempts: attempts ? [span(attempts, "dim")] : "",
+		spend: spend ? [span(spend, "dim")] : "",
+		outcome: outcome.length > 0 ? outcome : "",
+	};
+	return { id: typeof role.key === "string" && role.key.length > 0 ? role.key : `r${index}`, cells };
+}
+
+/** Columns in ANSI order; lower priorities hide first, so a narrow pane keeps role, status and outcome. */
+function roleColumns(showAttempts: boolean): TspTableColumn[] {
+	return compact<TspTableColumn>([
+		{ id: "grade", head: "Grade", align: "center", priority: 7 },
+		{ id: "status", head: "Status", priority: 9 },
+		{ id: "role", head: "Role", truncate: "end", priority: 10 },
+		{ id: "model", head: "Model", truncate: "middle", priority: 6, grow: 1 },
+		{ id: "effort", head: "Effort", priority: 3 },
+		showAttempts && { id: "attempts", head: "Attempts", align: "end", priority: 4 },
+		{ id: "spend", head: "Spend", align: "end", priority: 5 },
+		{ id: "outcome", head: "Outcome", priority: 8 },
+	]);
+}
+
+function describeHeadline(stats: CouncilRunStats): NativeNode {
+	const facts = [
+		...(typeof stats.durationMs === "number" ? [formatDuration(stats.durationMs)] : []),
+		`rounds ${formatNumber(count(stats.rounds))}`,
+		`${formatNumber(count(stats.reviewersSucceeded))}/${formatNumber(count(stats.reviewersTotal))} reviewers`,
+		...compact([councilUsageText(stats.total)]),
+	];
+	return row(
+		compact([
+			keyed(text([span("Council", "strong accent")]), "title"),
+			keyed(councilStateBadge(stats.state), "state"),
+			keyed(text([span(facts.join(" · "), "muted")], { wrap: "word" }), "facts"),
+			stats.dispositionsUnavailable === true &&
+				node("badge", { text: "dispositions unreadable", tone: "warning" }, undefined, "dispositions"),
+		]),
+		{ gap: "sm", align: "baseline", wrap: true },
+	);
+}
+
+function describeRoles(stats: CouncilRunStats): NativeNode[] {
+	if (stats.roles.length === 0) return [];
+	const showAttempts = stats.roles.some(role => role.kind === "reviewer" && count(role.attempts) > 1);
+	const cols = roleColumns(showAttempts);
+	const segments = segmentRolesByRound(stats.roles);
+	let offset = 0;
+	return segments.map((segment, index) => {
+		const rows = segment.roles.map((role, at) => roleRow(role, offset + at, showAttempts));
+		offset += segment.roles.length;
+		const table = node("table", { cols, rows }, undefined, "table");
+		if (segment.heading === undefined) return keyed(table, `g${index}`);
+		return node(
+			"col",
+			{ gap: "xs" },
+			[keyed(text([span(segment.heading, "muted strong")]), "head"), table],
+			`g${index}`,
+		);
+	});
+}
+
+function describeWarnings(stats: CouncilRunStats): NativeNode | undefined {
+	const lines = compact(
+		stats.warnings.map((warning, index) =>
+			typeof warning === "string" ? describeCouncilWarning(warning, `w${index}`) : undefined,
+		),
+	);
+	return lines.length > 0 ? node("col", { gap: "none" }, lines, "warnings") : undefined;
+}
+
+/** One node per stats object, so a re-described card hands the reconciler the same subtree. */
+const describedStats = new WeakMap<CouncilRunStats, NativeNode>();
+
+/**
+ * The native stats block: the headline (state badge, duration, rounds, reviewers, spend), one role
+ * table per round group (one table when the roster is ungrouped) and the run's warnings. The same
+ * projection as {@link renderCouncilStatsHeader}, laid out by the terminal instead of by width.
+ */
+export function describeCouncilStats(stats: CouncilRunStats): NativeNode {
+	const cached = describedStats.get(stats);
+	if (cached) return cached;
+	const groups = describeRoles(stats);
+	const described = col(
+		compact([
+			keyed(describeHeadline(stats), "headline"),
+			groups.length > 0 && node("col", { gap: "sm" }, groups, "roles"),
+			describeWarnings(stats),
+		]),
+		{ role: `${COUNCIL_NATIVE_ROLE}.stats`, gap: "sm" },
+	);
+	describedStats.set(stats, described);
+	return described;
 }

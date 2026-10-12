@@ -238,7 +238,11 @@ const PERSISTED_COUNCIL_REPORT_SCHEMA = {
 	},
 } as const;
 
-export const COUNCIL_PLANNER_SCHEMA = {
+/**
+ * Shape of a draft plan: Main's raw Markdown submission wrapped with empty metadata, or a legacy
+ * planner child's structured output.
+ */
+const COUNCIL_PLANNER_SCHEMA = {
 	type: "object",
 	properties: {
 		plan: { type: "string", minLength: 1, maxLength: COUNCIL_PLAN_CHAR_LIMIT },

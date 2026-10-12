@@ -21,6 +21,16 @@ import { padToWidth } from "@oh-my-pi/pi-tui/render/utils";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { formatCostCapped } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer.fork";
 import { sharedSpinnerFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
+import { getKeybindings } from "@oh-my-pi/pi-tui/keybindings";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
+import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
+import {
+	COUNCIL_PANE_CANCEL_ACTION,
+	COUNCIL_PANE_OPEN_ACTION,
+	COUNCIL_PANE_TOGGLE_ACTION,
+	councilPaneRowForKey,
+	describeCouncilPane,
+} from "./council-pane-native";
 
 /** Shared compact-HUD row ceiling used by subagents and Council. */
 export const SUBAGENT_HUD_VISIBLE_LIMIT = 8;
@@ -62,6 +72,8 @@ export interface CouncilPaneRowSnapshot {
 	tokens?: number;
 	cost?: number;
 	error?: string;
+	/** Child agent whose transcript the agent hub can open; absent for Main (planner, main-mode adjudicator). */
+	agentId?: string;
 }
 
 export interface CouncilPaneUsageSnapshot {
@@ -95,6 +107,10 @@ export interface CouncilPaneOptions {
 	getTerminalRows?: () => number;
 	getEditorMaxHeight?: () => number;
 	now?: () => number;
+	/** Native Cancel control; the same path Esc takes (`CouncilController.cancelCouncilRun`). */
+	onCancel?: () => void;
+	/** Native member-row click: open that child's transcript. */
+	onOpenAgent?: (agentId: string) => void;
 }
 
 /** Holds mutable HUD and editor-adjacent chrome outside transcript history. */
@@ -211,6 +227,16 @@ export class CouncilPaneComponent extends AnchoredLiveContainer {
 	#nowMs: number;
 	#topologyKey = "inactive";
 	#scrollView: ScrollView | undefined;
+	readonly #onCancel: (() => void) | undefined;
+	readonly #onOpenAgent: ((agentId: string) => void) | undefined;
+	readonly #native = new Memo<NativeNode>();
+	/**
+	 * Native-only disclosure of single members, toggled on their `agent` node; a member without an
+	 * entry follows the pane's expanded flag. Replaced (never mutated) so the memo sees a change.
+	 */
+	#memberCollapsed: ReadonlyMap<string, boolean> = new Map();
+	/** Run the member overrides belong to; a new run starts clean. */
+	#memberRunId: string | undefined;
 
 	constructor(options: CouncilPaneOptions) {
 		super();
@@ -218,6 +244,8 @@ export class CouncilPaneComponent extends AnchoredLiveContainer {
 		this.#getTerminalRows = options.getTerminalRows ?? (() => process.stdout.rows ?? 24);
 		this.#getEditorMaxHeight = options.getEditorMaxHeight ?? (() => 6);
 		this.#now = options.now ?? Date.now;
+		this.#onCancel = options.onCancel;
+		this.#onOpenAgent = options.onOpenAgent;
 		this.#nowMs = this.#now();
 	}
 
@@ -239,6 +267,7 @@ export class CouncilPaneComponent extends AnchoredLiveContainer {
 		const nextTopology = next ? this.#snapshotTopology(next) : "inactive";
 		if (this.#snapshot === next && this.#topologyKey === nextTopology) return;
 		this.#snapshot = next;
+		this.#reconcileMemberOverrides(next);
 		this.#nowMs = this.#now();
 		const nextActive = this.isActive();
 		const topologyChanged = this.#topologyKey !== nextTopology;
@@ -287,6 +316,67 @@ export class CouncilPaneComponent extends AnchoredLiveContainer {
 		if (!paging && scrollView.getScrollOffset() === before) return false;
 		this.#tui.requestComponentRender(this);
 		return true;
+	}
+
+	/**
+	 * Natively the pane is one dock card. Memoized on the snapshot object and view state only, so the
+	 * ANSI ticker's component repaints hand the reconciler the same node; motion is the terminal's
+	 * (`elapsed`, agent spinners). No run on screen keeps a mounted hidden node, so the wire id survives.
+	 */
+	override describe(cx: DescribeContext): NativeNode {
+		const agents = cx.supports("agent");
+		const progress = cx.supports("progress");
+		const [expandKey = "ctrl+o"] = getKeybindings().getKeys("app.tools.expand");
+		return this.#native.get(
+			[this.#snapshot, this.#expanded, this.#memberCollapsed, expandKey, agents, progress],
+			() =>
+				describeCouncilPane(
+					this.#snapshot,
+					{ expanded: this.#expanded, memberCollapsed: this.#memberCollapsed, expandKey, nowMs: this.#now() },
+					cx,
+				),
+		);
+	}
+
+	handleNativeEvent(event: NativeUiEvent): void {
+		if (!this.isActive()) return;
+		if (event.type === "toggle") {
+			const row = councilPaneRowForKey(this.#snapshot, event.key);
+			if (!row || !this.#snapshot) return;
+			this.#memberRunId = this.#snapshot.runId;
+			this.#memberCollapsed = new Map(this.#memberCollapsed).set(row.key, event.collapsed);
+			return;
+		}
+		if (event.type !== "action") return;
+		switch (event.act) {
+			case COUNCIL_PANE_TOGGLE_ACTION:
+				// The same flag Ctrl+O flips, so the ANSI frame, the hotkey and the dock card agree.
+				this.toggleExpanded();
+				return;
+			case COUNCIL_PANE_CANCEL_ACTION:
+				this.#onCancel?.();
+				return;
+			case COUNCIL_PANE_OPEN_ACTION: {
+				const agentId = councilPaneRowForKey(this.#snapshot, event.key)?.agentId;
+				if (agentId) this.#onOpenAgent?.(agentId);
+			}
+		}
+	}
+
+	/** Drop member overrides of rows that left the roster, and all of them when the run changes. */
+	#reconcileMemberOverrides(next: CouncilPaneSnapshot | undefined): void {
+		if (this.#memberCollapsed.size === 0) return;
+		if (!next || next.runId !== this.#memberRunId) {
+			this.#memberCollapsed = new Map();
+			return;
+		}
+		const kept = [...this.#memberCollapsed].filter(([key]) => next.rows.some(row => row.key === key));
+		if (kept.length !== this.#memberCollapsed.size) this.#memberCollapsed = new Map(kept);
+	}
+
+	override invalidate(): void {
+		super.invalidate();
+		this.#native.clear();
 	}
 
 	override render(width: number): readonly string[] {

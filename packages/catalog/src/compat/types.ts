@@ -7,6 +7,7 @@
 import type { Effort } from "../effort";
 import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
+import "./types.fork";
 
 /** Class-membership matcher kinds, most to least specific. */
 export type MatcherKind = "exact" | "bounded" | "namespace" | "prefix" | "glob";

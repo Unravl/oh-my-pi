@@ -8,9 +8,10 @@
  * through the coordinator, so keeping the constants here is what stops that cycle from becoming a
  * temporal-dead-zone crash whenever the helper is imported first.
  */
-export const COUNCIL_GRAMMAR = "<task> | status | cancel | resume [run-id] | config";
+export const COUNCIL_GRAMMAR =
+	"<task> | status | cancel | resume [run-id] | config | demo [run|still|consult|plan|stop]";
 
 export const COUNCIL_USAGE = [
 	`Usage: /council [--] ${COUNCIL_GRAMMAR}`,
-	"A council sends your task to every enabled reviewer role in parallel and adjudicates their findings into one plan, spending on every configured role. `resume` with no run id continues the newest resumable run; `/council config` sets the roster.",
+	"A council sends your task to every enabled reviewer role in parallel and adjudicates their findings into one plan, spending on every configured role. `resume` with no run id continues the newest resumable run; `/council config` sets the roster; `/council demo` plays a mock council to preview the UI (no model calls, nothing saved).",
 ].join("\n");

@@ -1,12 +1,19 @@
 import { type Component, Container, Text } from "@oh-my-pi/pi-tui";
+import { card, compact, keyed, kv, node, span, text } from "@oh-my-pi/pi-tui/native/describe";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
+import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { fileHref } from "@oh-my-pi/pi-tui/tools/native-view";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { replaceTabs, shortenEmbeddedPaths } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type CouncilRunStats, loadCouncilAdjudications, summarizeCouncilRun } from "../../council/stats";
 import { CouncilStorage, CouncilStorageError, councilArtifactUrl } from "../../council/storage";
+import { resolveLocalUrlToPath } from "../../internal-urls/local-protocol";
 import type { CustomMessage } from "../../session/messages";
 import type { ToolSession } from "../../tools";
-import { renderCouncilStatsHeader } from "./council-stats";
+import { COUNCIL_NATIVE_ROLE, councilCardStatus, councilStateTone } from "./council-native";
+import { describeCouncilStats, renderCouncilStatsHeader } from "./council-stats";
 
 /**
  * Durable council run-lifecycle event.
@@ -38,10 +45,34 @@ const MAX_ERROR_CHARS = 180;
  * The persisted `details.stats` is a point-in-time snapshot; a run that is later resumed and
  * re-settled would leave it stale, so the live transcript re-reads the manifest and recomputes.
  */
-export type CouncilRunStatsLoader = (
+export type CouncilRunStatsLoader = ((
 	details: CouncilRunEventDetails | undefined,
 	signal: AbortSignal,
-) => Promise<CouncilRunStats>;
+) => Promise<CouncilRunStats>) &
+	CouncilLocalPathResolver;
+
+/**
+ * Optional companion of a card loader: the on-disk path of a `local://` URL in the session the
+ * loader is pinned to, so native cards can link artifacts. Absent or `undefined` → the link stays text.
+ */
+export interface CouncilLocalPathResolver {
+	resolveLocalPath?: (url: string) => string | undefined;
+}
+
+/** `resolveLocalPath` for a session; never throws (a foreign or malformed URL is just unlinked). */
+export function councilLocalPathResolver(
+	session: Pick<ToolSession, "localProtocolOptions">,
+): (url: string) => string | undefined {
+	return url => {
+		const options = session.localProtocolOptions;
+		if (!options || !url.startsWith("local://")) return undefined;
+		try {
+			return resolveLocalUrlToPath(url, options);
+		} catch {
+			return undefined;
+		}
+	};
+}
 
 type HydrationState =
 	| { kind: "idle" }
@@ -99,7 +130,7 @@ function persistedStats(details: CouncilRunEventDetails | undefined): CouncilRun
 export function createCouncilRunStatsLoader(
 	session: Pick<ToolSession, "localProtocolOptions" | "sessionManager">,
 ): CouncilRunStatsLoader {
-	return async (details, signal) => {
+	const loader: CouncilRunStatsLoader = async (details, signal) => {
 		if (signal.aborted) throw signal.reason;
 		const runId = typeof details?.runId === "string" && details.runId.length > 0 ? details.runId : undefined;
 		const manifestUrl =
@@ -122,6 +153,8 @@ export function createCouncilRunStatsLoader(
 		if (signal.aborted) throw signal.reason;
 		return summarizeCouncilRun(manifest, load.adjudications, { adjudicationsUnreadable: load.unreadable });
 	};
+	loader.resolveLocalPath = councilLocalPathResolver(session);
+	return loader;
 }
 
 /**
@@ -154,6 +187,7 @@ export class CouncilRunEventComponent extends Container implements Component {
 	#abort: AbortController | undefined;
 	#state: HydrationState = { kind: "idle" };
 	#disposed = false;
+	readonly #native = new Memo();
 
 	constructor(
 		private readonly message: CustomMessage<CouncilRunEventDetails>,
@@ -217,5 +251,90 @@ export class CouncilRunEventComponent extends Container implements Component {
 		if (!stats && this.#state.kind === "error") {
 			this.addChild(new Text(theme.fg("warning", this.#state.message), 1, 0));
 		}
+	}
+
+	/**
+	 * Natively a lifecycle event is a one-line notice, and the terminal event is the run's card:
+	 * the stats block (hydrated stats replace the persisted ones, as in ANSI) plus plan and resume
+	 * pointers. Rebuilt only when the hydration state changes; the message itself is immutable.
+	 */
+	override describe(): NativeNode {
+		return this.#native.get([this.#state], () =>
+			this.#isTerminalEvent() ? this.#describeTerminal() : this.#describeNotice(),
+		);
+	}
+
+	#describeNotice(): NativeNode {
+		return node("row", { gap: "sm", align: "start", role: `${COUNCIL_NATIVE_ROLE}.event` }, [
+			node("icon", { name: "users" }, undefined, "icon"),
+			keyed(text([span(displayContent(this.message), "muted")], { wrap: "word" }), "text"),
+		]);
+	}
+
+	#describeTerminal(): NativeNode {
+		const state = this.#state;
+		const stats = state.kind === "ready" ? state.stats : persistedStats(this.message.details);
+		const content = displayContent(this.message);
+		const runId = bounded(
+			stats?.runId ?? (typeof this.message.details?.runId === "string" ? this.message.details.runId : ""),
+			64,
+		);
+		// The state lives in the stats headline badge and the card's status chip; the head names the run.
+		const head: TspText = compact([
+			span("Council run", "strong accent"),
+			runId ? span(` ${runId.slice(0, 8)}`, "mono dim") : undefined,
+		]);
+		const body: NativeNode[] = [];
+		if (stats) {
+			body.push(keyed(describeCouncilStats(stats), "stats"));
+			const pointers = this.#describePointers(stats, content);
+			if (pointers) body.push(pointers);
+		} else if (state.kind === "loading") {
+			body.push(node("spinner", { label: [span("Loading council stats…", "muted")] }, undefined, "loading"));
+		} else {
+			body.push(keyed(text([span(content, "muted")], { wrap: "word" }), "content"));
+		}
+		// A failed re-derivation is reported even when the persisted projection stands in for it.
+		if (state.kind === "error") {
+			body.push(keyed(text([span(state.message, "warning")], { wrap: "word" }), "error"));
+		}
+		return card(
+			{
+				role: `${COUNCIL_NATIVE_ROLE}.run`,
+				head,
+				title: runId ? `Council run ${runId}` : undefined,
+				tone: stats ? councilStateTone(stats.state) : undefined,
+				status: stats ? councilCardStatus(stats.state) : undefined,
+				collapsible: true,
+				collapsed: false,
+			},
+			body,
+		);
+	}
+
+	/**
+	 * `Plan` and `Resume` facts. The plan links to its file once the run says it was published (the
+	 * persisted line names its `local://` URL, or the state is completed); resume comes from the
+	 * persisted line and is dropped once the hydrated run has completed.
+	 */
+	#describePointers(stats: CouncilRunStats, content: string): NativeNode | undefined {
+		const outputPath = typeof stats.outputPath === "string" ? bounded(stats.outputPath, 200) : "";
+		const completed = stats.state === "completed" || stats.state === "completed-degraded";
+		let plan: TspText | undefined;
+		if (outputPath) {
+			const url = `local://${outputPath}`;
+			const published = completed || content.includes(`Final: ${url}`);
+			const href = published ? fileHref(this.loader?.resolveLocalPath?.(url)) : undefined;
+			plan = compact([
+				span(url, "path", href ? { href } : undefined),
+				!published && span(" · not published", "muted"),
+			]);
+		}
+		const resumeId = completed ? undefined : /resumable: \/council resume ([\w.-]+?)\.?$/.exec(content)?.[1];
+		const facts = kv([
+			["Plan", plan],
+			["Resume", resumeId ? [span(`/council resume ${resumeId}`, "mono")] : undefined],
+		]);
+		return facts && keyed(facts, "pointers");
 	}
 }

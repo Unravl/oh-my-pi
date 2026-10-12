@@ -1,6 +1,6 @@
 /**
- * Fork-local Council transcript cards for {@link UiHelpers}. `ui-helpers.ts` keeps only thin
- * `FORK(council)` hooks that call into this module.
+ * Fork-local transcript cards (Council, Plan Reviewer) for {@link UiHelpers}. `ui-helpers.ts` keeps
+ * only thin `FORK(council)` hooks that call into this module.
  */
 import type { CouncilSummaryDelivery } from "../../council/coordinator";
 import { COUNCIL_RUN_MESSAGE_TYPE, COUNCIL_SUMMARY_MESSAGE_TYPE } from "../../council/events";
@@ -16,6 +16,7 @@ import {
 	createCouncilSummaryManifestLoader,
 } from "../../modes/components/council-summary";
 import type { InteractiveModeContext } from "../../modes/types";
+import { createPlanReviewFindingsCard, PLAN_REVIEW_FINDINGS_MESSAGE_TYPE } from "../../plan-review/card";
 import type { CustomMessage } from "../../session/messages";
 
 /** Council summary / run-event cards mounted in the transcript, plus live-only summary cards. */
@@ -67,6 +68,7 @@ export class CouncilTranscriptCards {
 			},
 			createCouncilSummaryManifestLoader(ctx.viewSession),
 			() => ctx.ui.requestRender(),
+			agentId => ctx.showAgentHub({ openAgentId: agentId }),
 		);
 		this.#live.set(delivery.runId, {
 			component,
@@ -76,8 +78,15 @@ export class CouncilTranscriptCards {
 		ctx.present(component);
 	}
 
-	/** Render a displayed Council custom message into the transcript; `false` for any other message. */
+	/** Render a displayed Council or Plan Reviewer custom message into the transcript; `false` for any other message. */
 	render(ctx: InteractiveModeContext, message: { readonly customType: string }): boolean {
+		if (message.customType === PLAN_REVIEW_FINDINGS_MESSAGE_TYPE) {
+			// Undecodable details fall through to the generic custom-message renderer.
+			const card = createPlanReviewFindingsCard(message as CustomMessage<unknown>);
+			if (!card) return false;
+			ctx.chatContainer.addChild(card);
+			return true;
+		}
 		if (message.customType === COUNCIL_SUMMARY_MESSAGE_TYPE) {
 			const summary = message as CustomMessage<CouncilSummaryDetails>;
 			const runId = typeof summary.details?.runId === "string" ? summary.details.runId : undefined;
@@ -93,8 +102,11 @@ export class CouncilTranscriptCards {
 				if (runId) this.#live.delete(runId);
 				return true;
 			}
-			const component = createCouncilSummaryCard(summary, createCouncilSummaryManifestLoader(ctx.viewSession), () =>
-				ctx.ui.requestRender(),
+			const component = createCouncilSummaryCard(
+				summary,
+				createCouncilSummaryManifestLoader(ctx.viewSession),
+				() => ctx.ui.requestRender(),
+				agentId => ctx.showAgentHub({ openAgentId: agentId }),
 			);
 			this.#cards.add(component);
 			ctx.chatContainer.addChild(component);

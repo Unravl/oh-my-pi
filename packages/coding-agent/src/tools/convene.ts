@@ -1,14 +1,33 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	NativeToolView,
+	RenderResultContextOptions,
+	RenderResultOptions,
+	ToolRenderResult,
+} from "@oh-my-pi/pi-tui/tools/renderer";
 import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { councilRoleLabel } from "../config/model-roles.fork";
 import { type CouncilConsultResult, runCouncilConsult } from "../council/consult";
 import type { CouncilConsultPlan } from "../council/preflight";
 import { formatCouncilKickoff, getCouncilCoordinator } from "../council/coordinator";
-import { isCouncilTerminalState } from "../council/state";
+import { COUNCIL_PLAN_HEADINGS } from "../council/schema";
+import { type CouncilManifest, isCouncilTerminalState } from "../council/state";
+import { resolveLocalUrlToPath } from "../internal-urls";
 import { cfgCouncilAutonomous, cfgCouncilTool } from "../council/settings";
 import conveneDescription from "../prompts/tools/convene.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { describeConveneToolCall, describeConveneToolResult } from "./convene-native";
+import {
+	applyConsultProgress,
+	type ConveneMemberDetails,
+	consultMembers,
+	conveneWatchedRound,
+	kickoffMembers,
+	settleConsultMembers,
+	snapshotMembers,
+	snapshotShape,
+} from "./convene-progress";
 
 const conveneSchema = type({
 	action: type('"plan" | "consult"').describe(
@@ -16,6 +35,9 @@ const conveneSchema = type({
 	),
 	task: type("string").describe(
 		"The question to put to the reviewers (`consult`) or the planning task (`plan`). State the decision, the constraint, and the files already in play.",
+	),
+	"draft?": type("string").describe(
+		`Your complete Markdown draft plan; required for \`plan\`, rejected for \`consult\`. Use exactly these five H2 headings, in order: ${COUNCIL_PLAN_HEADINGS.map(heading => `## ${heading}`).join(", ")}.`,
 	),
 });
 
@@ -31,6 +53,22 @@ export interface ConveneToolDetails {
 	launched?: number;
 	warnings?: string[];
 	cost?: number;
+	/**
+	 * Structured per-child progress for native surfaces: consult reviewers, or a plan run's watched
+	 * round plus its delegated adjudicator. Never model-facing; the text content is.
+	 */
+	members?: ConveneMemberDetails[];
+	/** Plan: the whole reviewer roster, across rounds; `members` holds only the watched round. */
+	reviewers?: number;
+	/** Plan: the round the members belong to, of `totalRounds`. */
+	round?: number;
+	totalRounds?: number;
+	usage?: { requests: number; tokens: number; cost: number };
+	/** Plan: the brief's `local://` URL and, when resolvable, its on-disk path. */
+	planUrl?: string;
+	planFile?: string;
+	/** Plan: offset in the result text where the plan body starts, after the header. */
+	planStart?: number;
 }
 
 /**
@@ -53,6 +91,9 @@ const COUNCIL_TOOL_PLAN_CHAR_LIMIT = 60_000;
  * truncation notice points at the per-reviewer transcripts instead of one file.
  */
 const COUNCIL_TOOL_CONSULT_CHAR_LIMIT = 60_000;
+
+/** Cadence for a plan run's live member stats; state and row-status changes are sent at once. */
+const PLAN_PROGRESS_INTERVAL_MS = 1_000;
 
 function formatUsage(usage: { requests: number; tokens: number; cost: number }): string {
 	return `${usage.requests} requests, ${usage.tokens} tokens, $${usage.cost.toFixed(4)}`;
@@ -110,6 +151,23 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 		return cfgCouncilTool.get(session.settings) ? new ConveneTool(session) : null;
 	}
 
+	/** Native (TSP) card: the `Council` head while arguments stream. ANSI keeps the default card. */
+	describeCall(args: Partial<ConveneToolParams>, options: RenderResultOptions): NativeToolView {
+		return describeConveneToolCall(args, options);
+	}
+
+	/** Native (TSP) card: live member rows, then settled consult answers or the adjudicated plan. */
+	describeResult(
+		result: ToolRenderResult<ConveneToolDetails>,
+		options: RenderResultContextOptions,
+		args?: Partial<ConveneToolParams>,
+	): NativeToolView {
+		return describeConveneToolResult(result, options, args);
+	}
+
+	/** The result view carries the head, so the call view is not drawn above it. */
+	readonly mergeCallAndResult = true;
+
 	async execute(
 		_id: string,
 		params: ConveneToolParams,
@@ -123,6 +181,11 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 			);
 		}
 		if (params.action === "consult") {
+			if (params.draft !== undefined) {
+				throw new Error(
+					'`draft` is only for `action: "plan"`. A consult puts `task` to the reviewers as a question; put anything they should read into `task`, or run `plan` to have the council review your draft.',
+				);
+			}
 			// Progress coalesces to a cadence, not a flood: reviewers emit frequent ticks, and the
 			// tool-result stream renders every onUpdate, so a per-tick line would outshout the task.
 			const PROGRESS_INTERVAL_MS = 2_000;
@@ -133,6 +196,10 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 			let launched = 0;
 			let answered = 0;
 			let consultPlan: CouncilConsultPlan | undefined;
+			// Native rows ride the same updates; a row's status change re-sends the last progress line
+			// at once rather than waiting out the text cadence, so the model-facing text is unchanged.
+			let members: ConveneMemberDetails[] = [];
+			let progressText = "";
 			try {
 				const result = await runCouncilConsult(host, params.task, {
 					signal,
@@ -140,42 +207,43 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 						lastProgressAt = 0;
 						consultPlan = plan;
 						launched = plan.members.length;
+						members = consultMembers(plan);
+						progressText = `Consulting ${plan.members.length} council reviewers: ${plan.members
+							.map(member => `${councilRoleLabel(member.role)}=${member.model.provider}/${member.model.id}`)
+							.join(", ")}.`;
 						onUpdate?.({
-							content: [
-								{
-									type: "text",
-									text: `Consulting ${plan.members.length} council reviewers: ${plan.members
-										.map(
-											member =>
-												`${councilRoleLabel(member.role)}=${member.model.provider}/${member.model.id}`,
-										)
-										.join(", ")}.`,
-								},
-							],
-							details: { action: "consult", launched: plan.members.length },
+							content: [{ type: "text", text: progressText }],
+							details: { action: "consult", launched: plan.members.length, members },
 						});
 					},
 					onProgress: (index, progress) => {
 						const now = Date.now();
-						if (now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+						const previous = members[index];
+						if (previous) members = members.with(index, applyConsultProgress(previous, progress, now));
+						if (now - lastProgressAt < PROGRESS_INTERVAL_MS) {
+							if (previous && members[index]?.status !== previous.status) {
+								onUpdate?.({
+									content: [{ type: "text", text: progressText }],
+									details: { action: "consult", launched, members },
+								});
+							}
+							return;
+						}
 						lastProgressAt = now;
 						const doing = progress.currentTool
 							? `${progress.currentTool}${progress.currentToolArgs ? ` ${progress.currentToolArgs}` : ""}`
 							: (progress.lastIntent ?? "working");
 						const memberRole = councilRoleLabel(consultPlan?.members[index]?.role ?? "");
+						progressText = `Consult in progress: ${memberRole} ${progress.status} — ${doing.slice(0, 200)}`;
 						onUpdate?.({
-							content: [
-								{
-									type: "text",
-									text: `Consult in progress: ${memberRole} ${progress.status} — ${doing.slice(0, 200)}`,
-								},
-							],
-							details: { action: "consult" },
+							content: [{ type: "text", text: progressText }],
+							details: { action: "consult", launched, members },
 						});
 					},
 				});
 				answered = result.replies.filter(reply => reply.answer !== undefined).length;
 				launched = result.replies.length;
+				members = settleConsultMembers(members, result.replies, Date.now());
 				return {
 					content: [{ type: "text", text: formatConsult(result) }],
 					details: {
@@ -184,6 +252,8 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 						launched,
 						warnings: result.warnings,
 						cost: result.usage.cost,
+						usage: result.usage,
+						members,
 					},
 				};
 			} finally {
@@ -197,7 +267,7 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 									: `Consult settled without answers (${launched} reviewer(s) launched) — the tool result carries the failure.`,
 						},
 					],
-					details: { action: "consult", answered: answered > 0 ? answered : undefined, launched },
+					details: { action: "consult", answered: answered > 0 ? answered : undefined, launched, members },
 				});
 			}
 		}
@@ -212,17 +282,70 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 				'`convene` with `action: "plan"` runs only in the main session. Use `action: "consult"` here, or ask the main agent to convene the full council.',
 			);
 		}
+		// The caller is the planner: it drafts before convening, so a missing draft is refused here,
+		// before the coordinator resolves a roster or spends anything.
+		const draft = params.draft;
+		if (draft === undefined || draft.trim().length === 0) {
+			throw new Error(
+				'`convene` with `action: "plan"` needs `draft`: your complete Markdown draft plan. Investigate and write it first, then convene the council to review it.',
+			);
+		}
 		const coordinator = getCouncilCoordinator(host);
-		const manifest = await coordinator.start(params.task, {
-			origin: "agent",
-			onKickoff: preview => {
-				onUpdate?.({
-					content: [{ type: "text", text: formatCouncilKickoff(preview) }],
-					details: { action: "plan", runId: preview.runId, state: "dispatching" },
-				});
-			},
-		});
-		await coordinator.completion;
+		// Native rows follow the coordinator's snapshots on the kickoff line already shown: a shape change
+		// (state, round, a row's status) is sent at once, live stats at most once a second.
+		let runId: string | undefined;
+		let kickoffText = "";
+		let lastShape = "";
+		let lastEmitAt = 0;
+		const unsubscribe = onUpdate
+			? coordinator.subscribe(snapshot => {
+					if (runId === undefined || snapshot.manifest.runId !== runId) return;
+					const members = snapshotMembers(snapshot);
+					const shape = snapshotShape(snapshot, members);
+					const now = Date.now();
+					if (shape === lastShape && now - lastEmitAt < PLAN_PROGRESS_INTERVAL_MS) return;
+					lastShape = shape;
+					lastEmitAt = now;
+					onUpdate({
+						content: [{ type: "text", text: kickoffText }],
+						details: {
+							action: "plan",
+							runId,
+							state: snapshot.manifest.state,
+							round: conveneWatchedRound(snapshot.manifest)?.round,
+							totalRounds: snapshot.manifest.config.rounds,
+							launched: members.filter(member => member.kind === "reviewer").length,
+							reviewers: snapshot.manifest.roster.filter(member => member.enabled).length,
+							members,
+						},
+					});
+				})
+			: undefined;
+		let manifest: CouncilManifest;
+		try {
+			manifest = await coordinator.start(params.task, {
+				origin: "agent",
+				draft,
+				onKickoff: preview => {
+					runId = preview.runId;
+					kickoffText = formatCouncilKickoff(preview);
+					onUpdate?.({
+						content: [{ type: "text", text: kickoffText }],
+						details: {
+							action: "plan",
+							runId: preview.runId,
+							state: "dispatching",
+							totalRounds: preview.rounds,
+							members: kickoffMembers(preview),
+							reviewers: preview.members.length,
+						},
+					});
+				},
+			});
+			await coordinator.completion;
+		} finally {
+			unsubscribe?.();
+		}
 		const settled = coordinator.snapshot ?? manifest;
 		const details: ConveneToolDetails = {
 			action: "plan",
@@ -232,6 +355,9 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 			launched: settled.rounds.at(-1)?.members.length,
 			warnings: settled.warnings,
 			cost: settled.usage.cost,
+			totalRounds: settled.config.rounds,
+			reviewers: settled.roster.filter(member => member.enabled).length,
+			usage: settled.usage,
 		};
 		if (!isCouncilTerminalState(settled.state) || settled.state === "interrupted" || settled.state === "failed") {
 			const reason = settled.failure?.reason ?? "the run did not complete";
@@ -244,14 +370,22 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 			throw new Error(`Council ${settled.runId} completed without producing a final plan.`);
 		}
 		const planUrl = `local://${settled.outputPath}`;
+		details.planUrl = planUrl;
+		try {
+			if (this.session.localProtocolOptions) {
+				details.planFile = resolveLocalUrlToPath(planUrl, this.session.localProtocolOptions);
+			}
+		} catch {
+			// No on-disk link; the card still shows the `local://` URL.
+		}
 		const truncated = plan.length > COUNCIL_TOOL_PLAN_CHAR_LIMIT;
 		const body = truncated
 			? `${plan.slice(0, COUNCIL_TOOL_PLAN_CHAR_LIMIT)}\n\n[truncated at ${COUNCIL_TOOL_PLAN_CHAR_LIMIT} of ${plan.length} characters — read ${planUrl} for the rest]`
 			: plan;
 		// Per-reviewer transcripts, not just the adjudicated result. The brief is one model's verdict on
 		// the reviewers' findings, and a caller that wants to know what was dispositioned away has to
-		// reach the reports themselves — most of all when the adjudicator is the planner that drafted
-		// the plan, which is what an unassigned `adjudicator` role produces.
+		// reach the reports themselves — most of all when the adjudicator runs on the caller's own
+		// model, which is what an unassigned `adjudicator` role produces.
 		const transcripts = settled.rounds
 			.flatMap(round => round.members)
 			.flatMap(member => member.agentIds ?? [])
@@ -268,6 +402,7 @@ export class ConveneTool implements AgentTool<typeof conveneSchema, ConveneToolD
 				? ["", "Warnings:", ...settled.warnings.map(warning => `- ${sanitizeText(warning)}`)]
 				: []),
 		].join("\n");
+		details.planStart = header.length + 2;
 		return {
 			content: [{ type: "text", text: `${header}\n\n${sanitizeText(body)}` }],
 			details,

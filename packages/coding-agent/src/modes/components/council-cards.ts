@@ -30,6 +30,8 @@ export interface CouncilCardLoaders {
 	summaryLoader?: CouncilSummaryManifestLoader;
 	/** Live stats re-derivation for terminal run-event cards; absent → the persisted projection stands alone. */
 	statsLoader?: CouncilRunStatsLoader;
+	/** Opens a council member's transcript from a summary card's native `history://` row; absent → rows stay text. */
+	openTranscript?: (agentId: string) => void;
 }
 
 /**
@@ -43,13 +45,14 @@ export function createCouncilSummaryCard(
 	message: CustomMessage<CouncilSummaryDetails>,
 	summaryLoader: CouncilSummaryManifestLoader | undefined,
 	requestRender: () => void,
+	openTranscript?: (agentId: string) => void,
 ): CouncilSummaryComponent {
 	const loader: CouncilSummaryManifestLoader =
 		summaryLoader ??
 		(async () => {
 			throw new Error("Council manifest access is unavailable");
 		});
-	return new CouncilSummaryComponent(message, loader, requestRender);
+	return new CouncilSummaryComponent(message, loader, requestRender, undefined, openTranscript);
 }
 
 /** The run-lifecycle card; a terminal event re-derives stats when a loader is available. */
@@ -77,6 +80,7 @@ export function createCouncilCard(
 			message as CustomMessage<CouncilSummaryDetails>,
 			loaders.summaryLoader,
 			requestRender,
+			loaders.openTranscript,
 		);
 	}
 	if (message.customType === COUNCIL_RUN_MESSAGE_TYPE) {

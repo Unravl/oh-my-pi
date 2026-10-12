@@ -74,6 +74,7 @@ import { ExtensionRunner } from "./extensibility/extensions/runner";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { scheduleMarketplaceAutoUpdate } from "./extensibility/plugins/marketplace-auto-update";
 import { registerDaemonProjectPresence } from "./launch/presence";
+import { bindLoadoutExtension } from "./loadout/extension";
 import type { MCPManager } from "./mcp";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import type { PrintModeOptions } from "./modes/print-mode";
@@ -2323,6 +2324,8 @@ export async function runRootCommand(
 			const extensionsResult = parsedArgs.trustedExtensions?.length
 				? await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)
 				: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus);
+			// FORK(loadout): bind /loadout with the preloaded set so `--loadout <name>` parses (loadout/extension.ts).
+			await bindLoadoutExtension(extensionsResult, cwd, eventBus);
 			const extensionFlagSink: ExtensionFlagSink = {
 				getFlags: () => ExtensionRunner.aggregateFlags(extensionsResult.extensions),
 				setFlagValue: (name, value) => {
@@ -2556,13 +2559,8 @@ export async function runRootCommand(
 				process.exit(1);
 			}
 
-			if (mode === "rpc" || mode === "rpc-ui" || isInteractive) {
-				// Long-lived hosts apply on-disk config edits (config.yml, project
-				// settings, `--config` overlays) live. No-op unless this is the
-				// persisting process-global instance.
-				settingsInstance.startWatching();
-				postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
-			}
+			// FORK(settings-isolation): no live config watching. A model/role change saved by another
+			// running omp session must not retarget this one; on-disk edits apply to new instances only.
 
 			if (mode === "rpc" || mode === "rpc-ui") {
 				// Branch-only protocol runner: keep RPC host code out of normal interactive startup.

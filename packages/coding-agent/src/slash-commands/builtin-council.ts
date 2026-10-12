@@ -20,6 +20,11 @@ export const BUILTIN_COUNCIL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			{ name: "cancel", description: "Cancel the active council run" },
 			{ name: "resume", description: "Resume an interrupted council run", usage: "[run-id]" },
 			{ name: "config", description: "Open council role configuration" },
+			{
+				name: "demo",
+				description: "Play a mock council (no model calls, nothing saved)",
+				usage: "[run|still|consult|plan|stop]",
+			},
 		],
 		handle: handleCouncilCommand,
 	},

@@ -3,7 +3,6 @@ import { type ExplicitModelRoleLookup, resolveExplicitModelPatterns } from "../c
 import type { Settings } from "../config/settings";
 import {
 	cfgCouncilAdvisorAdjudicator,
-	cfgCouncilAdvisorPlanner,
 	cfgCouncilAdvisorReviewers,
 	cfgCouncilMembers,
 	cfgCouncilRounds,
@@ -14,7 +13,11 @@ export const COUNCIL_ROLE_ID_MAX_LENGTH = 64;
 /** Grammar for council roster role identifiers. */
 export const COUNCIL_ROLE_ID = /^[a-z][a-z0-9]{0,63}$/;
 
-/** Model role driving the council planner. Reserved: it is a lead, never a roster slot. */
+/**
+ * Reserved roster id. The live Main session is every run's planner, and `planner` names that phase
+ * across the manifest, stats, and pane, so a roster slot may not claim it. Never resolved as a
+ * model role.
+ */
 export const COUNCIL_PLANNER_ROLE = "planner";
 /** Model role driving a delegated council adjudicator. Reserved: it is a lead, never a roster slot. */
 export const COUNCIL_ADJUDICATOR_ROLE = "adjudicator";
@@ -23,12 +26,11 @@ export const COUNCIL_ADJUDICATOR_ROLE = "adjudicator";
  * with the built-in `modelRoles.advisor` lookup when council resolves the slot's selector chain.
  */
 export const COUNCIL_ADVISOR_ROLE = "advisor";
-/** The two reserved lead roles, in presentation order. */
-export const COUNCIL_LEAD_ROLES: readonly string[] = [COUNCIL_PLANNER_ROLE, COUNCIL_ADJUDICATOR_ROLE];
+/** The reserved lead roles with a Model Hub row, in presentation order. */
+export const COUNCIL_LEAD_ROLES: readonly string[] = [COUNCIL_ADJUDICATOR_ROLE];
 
 /** Per-role advisor opt-in. Each flag attaches a live advisor to that council role's own turns. */
 export interface CouncilAdvisorConfig {
-	planner: boolean;
 	reviewers: boolean;
 	/** Applies to a delegated adjudicator only; a Main-mode adjudicator follows `advisor.enabled`. */
 	adjudicator: boolean;
@@ -91,6 +93,12 @@ function parseMember(globalPath: string, value: unknown, index: number): Council
 		throw new CouncilConfigError(
 			`${settingPath}.role`,
 			`${settingPath}.role: '${value.role}' is reserved for the council ${value.role} lead and cannot be a roster member. Rename this member in ${globalPath}; assign the lead through modelRoles.${value.role}.`,
+		);
+	}
+	if (value.role === COUNCIL_PLANNER_ROLE) {
+		throw new CouncilConfigError(
+			`${settingPath}.role`,
+			`${settingPath}.role: '${value.role}' is reserved for the council's planning phase, which your main session runs, and cannot be a roster member. Rename this member in ${globalPath}.`,
 		);
 	}
 	if (value.role === COUNCIL_ADVISOR_ROLE) {
@@ -205,9 +213,9 @@ export type CouncilMemberSelectorResolution =
 	| { kind: "resolved"; selector: string };
 
 /**
- * Resolve only an explicitly configured Council selector chain, for a roster slot or for one of the
- * reserved lead roles (`planner`, `adjudicator`). Built-in role priorities are intentionally
- * excluded: a council assignment is always an explicit pin, never a role default.
+ * Resolve only an explicitly configured Council selector chain, for a roster slot or for the
+ * reserved `adjudicator` lead. Built-in role priorities are intentionally excluded: a council
+ * assignment is always an explicit pin, never a role default.
  */
 export function resolveCouncilMemberSelector(settings: Settings, role: string): CouncilMemberSelectorResolution {
 	const rawModelRoles = settings.getRawSetting("modelRoles");
@@ -229,6 +237,8 @@ export function resolveCouncilMemberSelector(settings: Settings, role: string): 
 		},
 	};
 	const value = modelRoles[role];
+	// A runtime `null` tombstone (a loadout pinning the role unassigned) hides lower layers.
+	if (value === null) return { kind: "unassigned" };
 	const wellFormed =
 		typeof value === "string" || (Array.isArray(value) && value.every(pattern => typeof pattern === "string"));
 	if (!wellFormed) return { kind: "invalid", selectorCount: 0, reason: "wrong-type" };
@@ -238,16 +248,14 @@ export function resolveCouncilMemberSelector(settings: Settings, role: string): 
 		: { kind: "invalid", selectorCount: selectors.length, reason: "zero-or-ambiguous" };
 }
 
-function parseAdvisorFlag(settings: Settings, key: "planner" | "reviewers" | "adjudicator"): boolean {
+function parseAdvisorFlag(settings: Settings, key: "reviewers" | "adjudicator"): boolean {
 	const settingPath = `council.advisor.${key}` as const;
 	const raw = settings.getRawSetting(settingPath);
 	const value = raw.configured
 		? raw.value
-		: key === "planner"
-			? cfgCouncilAdvisorPlanner.get(settings)
-			: key === "reviewers"
-				? cfgCouncilAdvisorReviewers.get(settings)
-				: cfgCouncilAdvisorAdjudicator.get(settings);
+		: key === "reviewers"
+			? cfgCouncilAdvisorReviewers.get(settings)
+			: cfgCouncilAdvisorAdjudicator.get(settings);
 	if (typeof value !== "boolean") {
 		throw new CouncilConfigError(settingPath, `${settingPath}: expected true or false, got ${String(value)}`);
 	}
@@ -350,7 +358,6 @@ export function parseCouncilConfig(settings: Settings): CouncilConfig {
 		members: roster,
 		rounds,
 		advisor: {
-			planner: parseAdvisorFlag(settings, "planner"),
 			reviewers: parseAdvisorFlag(settings, "reviewers"),
 			adjudicator: parseAdvisorFlag(settings, "adjudicator"),
 		},

@@ -1,7 +1,20 @@
 /**
- * FORK(council): Council role display names. Local-only; `model-roles.ts` keeps a single hook that
- * lets an unnamed roster slot read as `Reviewer N`.
+ * FORK(council) FORK(plan-review): fork role ids and display names. Local-only; `model-roles.ts` keeps
+ * thin hooks that list fork roles in the Roles screen and label them (`Reviewer N`, `Plan Reviewer`).
  */
+
+/** Model role the Plan Reviewer subagent runs on; unassigned falls back to `@slow`. */
+export const PLAN_REVIEWER_ROLE = "planReviewer";
+export const PLAN_REVIEWER_ROLE_NAME = "Plan Reviewer";
+
+/** Fork roles listed in the Roles screen even while unassigned. */
+export const FORK_KNOWN_ROLE_IDS: readonly string[] = [PLAN_REVIEWER_ROLE];
+
+/** Display name for fork-known roles: `Plan Reviewer` for `planReviewer`, else {@link councilSlotLabel}. */
+export function forkRoleLabel(role: string): string | undefined {
+	if (role === PLAN_REVIEWER_ROLE) return PLAN_REVIEWER_ROLE_NAME;
+	return councilSlotLabel(role);
+}
 
 /**
  * `Reviewer N` for a positional council roster slot id (`council1`…), `undefined` for any other

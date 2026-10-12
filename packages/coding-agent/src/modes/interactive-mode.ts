@@ -412,6 +412,9 @@ import type { CouncilSummaryDelivery } from "../council/coordinator";
 import type { CouncilPaneComponent } from "./components/council-pane";
 import { CouncilController } from "./controllers/council-controller";
 import { createCouncilPane, enterCouncilPlanMode, showCouncilHotkeys } from "./interactive-mode.fork";
+// FORK(plan-review)
+import { PLAN_REVIEW_VALIDATE_OPTION } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay.fork";
+import { PlanReviewController } from "../plan-review/controller";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -1198,6 +1201,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	// FORK(council): Council pane and controller (interactive-mode.fork.ts).
 	councilPane: CouncilPaneComponent;
 	readonly councilController: CouncilController;
+	// FORK(plan-review): Plan Reviewer subagent lifecycle (plan-review/controller.ts).
+	readonly planReviewController: PlanReviewController;
 	pendingMessagesContainer: Container;
 	/** Judge-batch and automatic-download progress rows above the working line. */
 	progressHudContainer: Container;
@@ -1698,6 +1703,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.pendingTools.clear();
 		// FORK(council): `/new` never fires the switch reconciler, so rebind Council to the new session id here.
 		this.councilController.rebindForSession();
+		// FORK(plan-review): drop any running Plan Reviewer bound to the old session.
+		this.planReviewController.reset();
 	}
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
@@ -1838,7 +1845,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.ui.setInlineMouseTrackingProvider(() => this.#mouseCapture);
 		this.chatContainer = new TranscriptContainer();
 		// FORK(council)
-		this.councilPane = createCouncilPane(this.ui, () => this.#computeEditorMaxHeight());
+		this.councilPane = createCouncilPane(this.ui, () => this.#computeEditorMaxHeight(), this);
 		this.pendingMessagesContainer = new AnchoredLiveContainer();
 		this.progressHudContainer = new AnchoredLiveContainer();
 		this.progressHudContainer.addChild(this.#judgmentBatchProgressHud);
@@ -1956,6 +1963,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#btwController = new BtwController(this);
 		// FORK(council)
 		this.councilController = new CouncilController(this);
+		// FORK(plan-review)
+		this.planReviewController = new PlanReviewController(this);
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
@@ -2192,6 +2201,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				// inside the composer.
 				nativeDock: [
 					new HudPillsRow(this),
+					// FORK(council): the live Council card leads the dock, above the working row.
+					this.councilPane,
 					this.btwContainer,
 					this.omfgContainer,
 					this.cleanseContainer,
@@ -2392,6 +2403,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			// FORK(council)
 			await this.councilController.quiesceForSessionTransition();
+			// FORK(plan-review)
+			this.planReviewController.reset();
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
 		});
@@ -6535,6 +6548,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.sessionManager.appendModeChange("plan", { planFilePath });
 		}
 
+		// FORK(plan-review): `plan.autoReview` runs the Plan Reviewer instead of showing the overlay.
+		if (await this.planReviewController.maybeAutoReview({ planFilePath, title: details.title, planContent }, options))
+			return;
+
 		const contextUsage = this.#getPlanApprovalContextUsage();
 		const keepContextLabel = this.#formatKeepContextLabel(contextUsage);
 		const keepContextDisabled = this.#isKeepContextDisabled(contextUsage);
@@ -6581,6 +6598,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"Approve and compact context",
 				keepContextLabel,
 				"Refine plan",
+				PLAN_REVIEW_VALIDATE_OPTION, // FORK(plan-review)
 				PLAN_SAVE_AND_QUIT_OPTION,
 			],
 			{
@@ -6599,8 +6617,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					else this.#planReviewAnnotationState.delete(annotationStateKey);
 				},
 				disabledIndices: keepContextDisabled ? [PLAN_KEEP_CONTEXT_OPTION_INDEX] : undefined,
-				// FORK(council)
-				header: options?.header,
+				// FORK(council) FORK(plan-review): Council header, else this plan's latest review summary.
+				header: options?.header ?? this.planReviewController.headerFor(planFilePath, planContent),
 			},
 			{ slider },
 		);
@@ -6608,6 +6626,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#hidePlanReview();
 			this.ui.requestRender();
 		};
+		// FORK(plan-review): `Validate plan` / `v` hands the plan to the Plan Reviewer subagent.
+		if (choice === PLAN_REVIEW_VALIDATE_OPTION) {
+			closePlanReview();
+			void this.planReviewController.start(
+				{ planFilePath, title: details.title, planContent: editedContent },
+				"manual",
+			);
+			return;
+		}
 
 		if (choice === PLAN_SAVE_AND_QUIT_OPTION) {
 			closePlanReview();
@@ -6838,6 +6865,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#liveCommandController.dispose();
 		// FORK(council)
 		this.councilController.dispose();
+		// FORK(plan-review)
+		this.planReviewController.reset();
 		this.#clearJudgmentBatchProgress();
 		this.#downloadActivityHud.dispose();
 		this.#cancelTodoAutoClearTimer();

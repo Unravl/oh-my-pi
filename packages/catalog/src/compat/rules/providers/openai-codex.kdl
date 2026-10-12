@@ -26,6 +26,12 @@ provider "openai-codex" {
 			cost input=4 output=20 cache-read=0.4 cache-write=5
 			limits context=1000000 max-tokens=128000
 		}
+		model "gpt-6.1-sol" name="GPT-6.1 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
+			limits context=1050000 max-tokens=128000
+		}
 		model "gpt-6-luna" name="GPT-6 Luna" {
 			reasoning #true
 			input "text" "image"
